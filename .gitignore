@@ -1,0 +1,15 @@
+node_modules/
+**/node_modules/
+dist/
+**/dist/
+.tanstack/
+.DS_Store
+.env
+.env.*
+*.local
+.firebase/
+**/.firebase/
+firebase-debug.log
+firebase-debug.*.log
+*service-account*.json
+*credentials*.json

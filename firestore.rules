@@ -1,0 +1,2448 @@
+rules_version = '2';
+
+// ============================================================================
+// SIGE HOSPITALAR — Cloud Firestore Security Rules (Prototype)
+// ============================================================================
+// Security Model:
+//   - Default deny on all paths.
+//   - Strict RBAC with 2 institutional roles:
+//       1) 'adm_master': Central Hospital Administration (full cross-ward visibility,
+//          catalog & ward list management, transfers, request approvals, audit review,
+//          technician provisioning, system settings, and backup metadata).
+//       2) 'ward': Isolated Hospital Ward Account ('enf-01' .. 'enf-07').
+//          ZERO cross-ward read or write access. Ward users can only read and operate
+//          within their own assigned wardId, manage PIN lock counters on technicians
+//          authorized for their ward, acknowledge/sync their own ward's alerts,
+//          create/confirm delivery on their own replenishment requests, and write
+//          append-only audit logs scoped to their own ward.
+//   - Mandatory Validator Function Pattern on BOTH create and update.
+//   - Immutable audit logs, immutable movement history (except auditable reversal),
+//     non-negative stock balances, strict state machine transitions, and bounded
+//     string/array sizes to prevent resource exhaustion / DoS.
+// ============================================================================
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// Collection: userProfiles
+// Document ID: {uid} (Firebase Auth UID)
+// Fields:
+//   - uid: string (required, immutable, == doc uid, 1..128 chars)
+//   - role: string (required, 'adm_master' | 'ward')
+//   - wardId: string | null (required, null for adm_master, 'enf-01'..'enf-07' for ward)
+//   - displayName: string (required, 1..120 chars)
+//   - email: string (required, valid email, <= 150 chars)
+//   - active: bool (required)
+//   - createdAt: timestamp (required, immutable, == request.time on create)
+//   - updatedAt: timestamp (required, == request.time)
+//
+// Collection: settings
+// Document ID: system
+// Fields:
+//   - institutionName: string (required, 1..120 chars)
+//   - expiryAlertDays: list<int> (required, 1..10 items, each 1..3650)
+//   - inactivityTimeoutMinutes: int (required, 1..1440)
+//   - maxPinAttempts: int (required, 1..20)
+//   - pinLockoutMinutes: int (required, 1..1440)
+//   - lastBackupAt: timestamp | null (required key, nullable)
+//   - updatedAt: timestamp (required, == request.time)
+//
+// Collection: categories
+// Document ID: {categoryId}
+// Fields:
+//   - name: string (required, 1..100 chars)
+//   - slug: string (required, 1..100 chars)
+//   - typeGroup: string (required, 'medication' | 'hospital_material' | 'general')
+//   - active: bool (required)
+//   - createdAt: timestamp (required, immutable, == request.time on create)
+//
+// Collection: catalogProducts
+// Document ID: {productId}
+// Fields:
+//   - name: string (required, 1..180 chars)
+//   - internalCode: string (required, 1..60 chars)
+//   - identification: string (required, 0..120 chars)
+//   - categoryId: string (required, 1..100 chars)
+//   - categoryName: string (required, 1..100 chars)
+//   - typeGroup: string (required, 'medication' | 'hospital_material' | 'general')
+//   - description: string (required, 0..1000 chars)
+//   - defaultUnit: string (required, 1..20 chars)
+//   - manufacturer: string (required, 0..120 chars)
+//   - defaultLotNumber: string (optional key, 0..80 chars)
+//   - defaultExpiryDate: string (optional key, '' or YYYY-MM-DD, <= 10 chars)
+//   - requiresBatchControl: bool (required)
+//   - requiresOpenClosedControl: bool (required)
+//   - defaultShelfLifeAfterOpenHours: number | null (required key, nullable, > 0 && <= 87600)
+//   - active: bool (required)
+//   - createdAt: timestamp (required, immutable, == request.time on create)
+//   - updatedAt: timestamp (required, == request.time)
+//
+// Collection: wards
+// Document ID: {wardId} ('enf-01' .. 'enf-07')
+// Fields:
+//   - id: string (required, immutable, == wardId)
+//   - code: string (required, 1..20 chars; mutable only by ADM MASTER)
+//   - name: string (required, 1..100 chars)
+//   - identification: string (required, 0..150 chars)
+//   - description: string (required, 0..500 chars)
+//   - active: bool (required)
+//   - authUid: string (required, immutable, 1..128 chars)
+//   - authEmail: string (required, immutable, valid email, <= 150 chars)
+//   - activeShiftId: string | null (required key, nullable, 1..128 chars)
+//   - activeShiftSummary: map | null (required key, nullable; keys: shiftName, openedByTechName, startedAtIso)
+//   - createdAt: timestamp (required, immutable, == request.time on create)
+//   - updatedAt: timestamp (required, == request.time)
+//
+// Subcollection: wards/{wardId}/wardProducts
+// Document ID: {productId} (catalogProductId)
+// Fields:
+//   - wardId: string (required, immutable, == wardId)
+//   - catalogProductId: string (required, immutable, == productId)
+//   - productName: string (required, 1..180 chars)
+//   - internalCode: string (required, 0..60 chars)
+//   - categoryId: string (required, 1..100 chars)
+//   - categoryName: string (required, 1..100 chars)
+//   - typeGroup: string (required, 'medication' | 'hospital_material' | 'general')
+//   - unit: string (required, 1..20 chars)
+//   - initialQuantity: number (required, >= 0)
+//   - minStock: number (required, >= 0)
+//   - maxStock: number (required, >= minStock)
+//   - trackOpenClosed: bool (required)
+//   - trackBatchExpiry: bool (required)
+//   - openedShelfLifeHours: number | null (required key, nullable, > 0 && <= 87600)
+//   - active: bool (required)
+//   - archivedFromActiveList: bool (required)
+//   - closedQty: number (required, >= 0)
+//   - openedQty: number (required, >= 0)
+//   - fractionatedQty: number (required, >= 0)
+//   - totalQty: number (required, >= 0, == closedQty + openedQty within 0.01)
+//   - receivedQtyOverride: number | null (optional key, nullable, >= 0 && <= 10000000; ADM MASTER only)
+//   - createdAt: timestamp (required, immutable, == request.time on create)
+//   - updatedAt: timestamp (required, == request.time)
+//
+// Subcollection: wards/{wardId}/inventoryLots
+// Document ID: {lotId}
+// Fields:
+//   - wardId: string (required, immutable, == wardId)
+//   - catalogProductId: string (required, immutable, 1..128 chars)
+//   - productName: string (required, 1..180 chars)
+//   - internalCode: string (required, 0..60 chars)
+//   - unit: string (required, 1..20 chars)
+//   - lotNumber: string (required, immutable, 1..80 chars)
+//   - expiryDate: string (required, immutable, '' or YYYY-MM-DD, <= 10 chars)
+//   - closedQty: number (required, >= 0)
+//   - openedQty: number (required, >= 0)
+//   - fractionatedQty: number (required, >= 0)
+//   - totalQty: number (required, >= 0, == closedQty + openedQty within 0.01)
+//   - openedAt: timestamp | null (required key, nullable)
+//   - openedExpiresAt: timestamp | null (required key, nullable)
+//   - status: string (required, 'active' | 'depleted' | 'discarded')
+//   - notes: string (required, 0..500 chars)
+//   - createdAt: timestamp (required, immutable, == request.time on create)
+//   - updatedAt: timestamp (required, == request.time)
+//
+// Subcollection: wards/{wardId}/shifts
+// Document ID: {shiftId}
+// Fields:
+//   - wardId: string (required, immutable, == wardId)
+//   - shiftType: string (required, immutable, 1..80 chars)
+//   - status: string (required, 'open' -> 'closed')
+//   - openedAt: timestamp (required, immutable, == request.time on create)
+//   - openedByTechId: string (required, immutable, 1..128 chars)
+//   - openedByTechName: string (required, immutable, 1..120 chars)
+//   - closedAt: timestamp | null (null when open, == request.time when closed)
+//   - closedByTechId: string | null (null when open, 1..128 chars when closed)
+//   - closedByTechName: string | null (null when open, 1..120 chars when closed)
+//   - handoverCheckedBy: string (required, '' when open, 1..120 chars when closed)
+//   - handoverNotes: string (required, 0..1000 chars)
+//   - summaryStats: map (required; keys: totalMovements, totalConsumedUnits, distinctProductsCount; all >= 0)
+//   - activeTechSessions: list<map> (required, immutable, 1..10 items; each: techId, techName, verifiedAt)
+//
+// Subcollection: wards/{wardId}/movements
+// Document ID: {movementId}
+// Fields:
+//   - operationKey: string (required, 1..128 chars)
+//   - wardId: string (required, == wardId)
+//   - wardName: string (required, 1..100 chars)
+//   - catalogProductId: string (required, 1..128 chars)
+//   - productName: string (required, 1..180 chars)
+//   - internalCode: string (required, 0..60 chars)
+//   - categoryName: string (required, 0..100 chars)
+//   - unit: string (required, 1..20 chars)
+//   - lotId: string (required, 1..128 chars)
+//   - lotNumber: string (required, 1..80 chars)
+//   - expiryDate: string (required, '' or YYYY-MM-DD, <= 10 chars)
+//   - type: string (required, 'entrada' | 'consumo' | 'ajuste' | 'perda' | 'descarte' | 'transferencia_saida' | 'transferencia_entrada' | 'estorno')
+//   - stateAction: string (required, 'closed_in' | 'opened_in' | 'closed_out' | 'opened_out' | 'open_unit' | 'fraction_out' | 'auto_out' | 'discard_all_or_partial' | 'adjustment')
+//   - quantity: number (required, >= 0 when (type == 'consumo' && stateAction == 'opened_out') || type == 'estorno'; otherwise > 0)
+//   - previousTotal, newTotal, previousClosed, newClosed, previousOpened, newOpened: number (required, >= 0)
+//   - shiftId: string | null (required key, nullable, 1..128 chars)
+//   - shiftLabel: string (required, 0..150 chars)
+//   - technicianId: string (required, 1..128 chars)
+//   - technicianName: string (required, 1..120 chars)
+//   - technicianProfessionalId: string (required, 0..80 chars)
+//   - observation: string (required, 0..1500 chars)
+//   - reversedMovementId: string | null (required key, nullable, 1..128 chars)
+//   - isReversed: bool (required, false -> true only)
+//   - reversedBy: string | null (null -> 1..120 chars on reversal)
+//   - reversedAt: timestamp | null (null -> == request.time on reversal)
+//   - createdByUid: string (required, immutable, == request.auth.uid on create)
+//   - createdAt: timestamp (required, immutable, == request.time on create)
+//
+// Subcollection: wards/{wardId}/physicalAudits
+// Document ID: {auditId}
+// Fields:
+//   - wardId: string (required, immutable, == wardId)
+//   - wardName: string (required, immutable, 1..100 chars)
+//   - catalogProductId: string (required, immutable, 1..128 chars)
+//   - productName: string (required, immutable, 1..180 chars)
+//   - unit: string (required, immutable, 1..20 chars)
+//   - lotId: string | null (required key, immutable, nullable, 1..128 chars)
+//   - lotNumber: string (required, immutable, 1..80 chars)
+//   - systemQty: number (required, immutable, >= 0)
+//   - physicalQty: number (required, immutable, >= 0)
+//   - difference: number (required, immutable, == physicalQty - systemQty within 0.01)
+//   - justification: string (required, immutable, 0..1000 chars; > 0 if difference != 0)
+//   - technicianId: string (required, immutable, 1..128 chars)
+//   - technicianName: string (required, immutable, 1..120 chars)
+//   - status: string (required, 'matched' | 'pending_review' -> 'approved_adjusted' | 'rejected')
+//   - reviewedBy: string | null (null on create, 1..120 chars on review)
+//   - reviewedAt: timestamp | null (null on create, == request.time on review)
+//   - reviewNotes: string (required, '' on create, 1..1000 chars on review)
+//   - createdAt: timestamp (required, immutable, == request.time on create)
+//
+// Collection: technicians
+// Document ID: {techId}
+// Fields:
+//   - fullName: string (required, 1..120 chars)
+//   - professionalId: string (required, 0..80 chars)
+//   - photoDataUrl: string (required, <= 150000 chars, '' or base64 image DataURL)
+//   - authorizedWards: list<string> (required, 1..7 items, subset of 'enf-01'..'enf-07')
+//   - pinHash: string (required, 64 lowercase hex chars — PBKDF2-SHA256)
+//   - pinSalt: string (required, 32 lowercase hex chars)
+//   - failedPinAttempts: int (required, 0..20)
+//   - lockedUntil: timestamp | null (required key, nullable)
+//   - lastFailedAt: timestamp | null (required key, nullable)
+//   - active: bool (required)
+//   - createdAt: timestamp (required, immutable, == request.time on create)
+//   - updatedAt: timestamp (required, == request.time)
+//
+// Collection: replenishmentRequests
+// Document ID: {requestId}
+// Fields:
+//   - wardId: string (required, immutable, 'enf-01'..'enf-07')
+//   - wardName: string (required, immutable, 1..100 chars)
+//   - catalogProductId: string (required, immutable, 1..128 chars)
+//   - productName: string (required, immutable, 1..180 chars)
+//   - internalCode: string (required, immutable, 0..60 chars)
+//   - unit: string (required, immutable, 1..20 chars)
+//   - requestedQty: number (required, immutable, > 0)
+//   - approvedQty: number | null (null -> null on 'em_analise', >= 0 on review, > 0 on direct ADM delivery)
+//   - deliveredQty: number | null (null -> > 0 on delivery)
+//   - reason: string (required, immutable, 1..1000 chars)
+//   - priority: string (required, immutable, 'baixa' | 'normal' | 'alta' | 'urgente')
+//   - requestedByTechId: string (required, immutable, 1..128 chars)
+//   - requestedByName: string (required, immutable, 1..120 chars)
+//   - status: string (required, 'pendente'|'em_analise' -> 'em_analise'|'aprovada'|'parcial'|'recusada'|'entregue'(ADM); 'aprovada'|'parcial' -> 'recusada'(ADM)|'entregue')
+//   - adminNotes: string (required, 0..1000 chars)
+//   - approvedByUid: string | null (null -> adm uid on review / direct ADM delivery)
+//   - approvedAt: timestamp | null (null -> == request.time on review / direct ADM delivery)
+//   - deliveredLotNumber: string (required, 0..80 chars)
+//   - deliveredExpiryDate: string (required, '' or YYYY-MM-DD, <= 10 chars)
+//   - deliveredByName: string (required, 0..120 chars)
+//   - deliveredAt: timestamp | null (null -> == request.time on delivery)
+//   - attachmentPhotoDataUrl: string (optional key, immutable, <= 280000 chars, '' or base64 image DataURL)
+//   - createdAt: timestamp (required, immutable, == request.time on create)
+//   - updatedAt: timestamp (required, == request.time)
+//
+// Collection: alerts
+// Document ID: {alertId}
+// Fields:
+//   - wardId: string (required, immutable, 'enf-01'..'enf-07')
+//   - wardName: string (required, 1..100 chars)
+//   - type: string (required, allowed alert types)
+//   - severity: string (required, 'critical' | 'warning' | 'info')
+//   - title: string (required, 1..220 chars)
+//   - message: string (required, 1..1000 chars)
+//   - relatedEntityId: string | null (required key, immutable, nullable, 1..128 chars)
+//   - relatedProductId: string | null (required key, immutable, nullable, 1..128 chars)
+//   - daysToExpire: int | null (required key, nullable, -36500..36500)
+//   - acknowledged: bool (required)
+//   - acknowledgedBy: string | null (required key, nullable, 1..120 chars)
+//   - acknowledgedAt: timestamp | null (required key, nullable)
+//   - createdAt: timestamp (required)
+//   - updatedAt: timestamp (required, == request.time)
+//
+// Collection: auditLogs (append-only, immutable)
+// Document ID: {logId}
+// Fields:
+//   - operationId: string (required, 1..128 chars)
+//   - wardId: string (required, 'ADM' or 'enf-01'..'enf-07')
+//   - wardName: string (required, 1..150 chars)
+//   - userUid: string (required, == request.auth.uid)
+//   - userRole: string (required, 'adm_master' | 'ward')
+//   - technicianId: string | null (required key, nullable, 1..128 chars)
+//   - technicianName: string (required, 1..120 chars)
+//   - productId: string | null (required key, nullable, 1..128 chars)
+//   - productName: string (required, 0..180 chars)
+//   - previousQty: number | null (required key, nullable, >= 0)
+//   - newQty: number | null (required key, nullable, >= 0)
+//   - operationType: string (required, 1..100 chars)
+//   - justification: string (required, 0..1000 chars)
+//   - details: string (required, 0..1500 chars)
+//   - createdAt: timestamp (required, == request.time)
+//
+// Collection: operationLocks (create-only idempotency locks)
+// Document ID: {operationKey}
+// Fields:
+//   - wardId: string (required, 'enf-01'..'enf-07')
+//   - createdByUid: string (required, == request.auth.uid)
+//   - createdAt: timestamp (required, == request.time)
+//
+// Collection: backups (ADM MASTER only, append-only)
+// Document ID: {backupId}
+// Fields:
+//   - type: string (required, 'automatico' | 'manual')
+//   - sizeKb: number (required, >= 0)
+//   - recordsSummary: map (required; keys: wards, catalogProducts, wardProducts, lots, movements; all int >= 0)
+//   - createdBy: string (required, 1..120 chars)
+//   - createdAt: timestamp (required, == request.time)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Default deny everything unless explicitly permitted below
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the user is authenticated
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Check if user owns the resource (for user-owned documents)
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Ensure uid field is not modified on update
+    function uidNotModified() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == resource.data.uid;
+    }
+
+    // Validate required fields exist
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    // Validate that the document contains only the allowed fields
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    // Validate string value length directly
+    function isStringWithLength(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    // Validate nullable string value length
+    function isNullableString(val, minLen, maxLen) {
+      return val == null || isStringWithLength(val, minLen, maxLen);
+    }
+
+    // Validate email format (and length limit)
+    function isValidEmail(email) {
+      return email is string &&
+        email.size() >= 5 &&
+        email.size() <= 150 &&
+        email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$");
+    }
+
+    // Validate optional YYYY-MM-DD date string or empty string
+    function isValidOptionalDateOnlyString(val) {
+      return val is string &&
+        val.size() <= 10 &&
+        (val == '' || val.matches("^\\d{4}-\\d{2}-\\d{2}$"));
+    }
+
+    // Validate that a list is a list and enforces size limits
+    function isValidList(list, maxSize) {
+      return list is list && list.size() <= maxSize;
+    }
+
+    // Validate that a map contains only allowed keys
+    function isValidMap(mapData, allowedKeys) {
+      return mapData is map && mapData.keys().hasOnly(allowedKeys);
+    }
+
+    // Validate that the document hasn't changed in immutable fields
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // Validate non-negative bounded number
+    function isNonNegativeBoundedNumber(val, maxVal) {
+      return val is number && val >= 0 && val <= maxVal;
+    }
+
+    // Validate positive bounded number
+    function isPositiveBoundedNumber(val, maxVal) {
+      return val is number && val > 0 && val <= maxVal;
+    }
+
+    // ===============================================================
+    // RBAC & Ward Isolation Helpers
+    // ===============================================================
+
+    function validWardIds() {
+      return ['enf-01', 'enf-02', 'enf-03', 'enf-04', 'enf-05', 'enf-06', 'enf-07'];
+    }
+
+    function isValidWardId(wardId) {
+      return wardId is string && wardId in validWardIds();
+    }
+
+    function isValidTypeGroup(typeGroup) {
+      return typeGroup in ['medication', 'hospital_material', 'general'];
+    }
+
+    function isBootstrapAdmin() {
+      return isAuthenticated() &&
+        request.auth.token.email == 'admmaster@sigehospitalar.local' &&
+        request.auth.token.email_verified == true;
+    }
+
+    function userProfilePath() {
+      return /databases/$(database)/documents/userProfiles/$(request.auth.uid);
+    }
+
+    function wardPath(wardId) {
+      return /databases/$(database)/documents/wards/$(wardId);
+    }
+
+    // Pure profile predicates (0 Firestore get/exists calls)
+    function isProfileAdmMaster(profile) {
+      return profile.role == 'adm_master' && profile.active == true;
+    }
+
+    function isProfileWardUser(profile) {
+      return profile.role == 'ward' &&
+        profile.active == true &&
+        isValidWardId(profile.wardId);
+    }
+
+    function isProfileActive(profile) {
+      return isProfileAdmMaster(profile) || isProfileWardUser(profile);
+    }
+
+    function canProfileAccessWard(profile, wardId) {
+      return isProfileAdmMaster(profile) ||
+        (isProfileWardUser(profile) && profile.wardId == wardId);
+    }
+
+    // Shift & replenishment state-transition helpers (declared before RBAC callers)
+    function isOpenShiftAfter(wardId, shiftId) {
+      let shiftDoc = getAfter(/databases/$(database)/documents/wards/$(wardId)/shifts/$(shiftId));
+      return shiftDoc != null && shiftDoc.data.status == 'open';
+    }
+
+    function isClosedShiftAfter(wardId, shiftId) {
+      let shiftDoc = getAfter(/databases/$(database)/documents/wards/$(wardId)/shifts/$(shiftId));
+      return shiftDoc != null && shiftDoc.data.status == 'closed';
+    }
+
+    function isValidWardShiftPointerTransition(wardId) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'activeShiftId', 'activeShiftSummary', 'updatedAt'
+        ]) &&
+        (
+          (resource.data.activeShiftId == null &&
+           request.resource.data.activeShiftId is string &&
+           isOpenShiftAfter(wardId, request.resource.data.activeShiftId)) ||
+          (resource.data.activeShiftId is string &&
+           request.resource.data.activeShiftId == null &&
+           request.resource.data.activeShiftSummary == null &&
+           isClosedShiftAfter(wardId, resource.data.activeShiftId))
+        );
+    }
+
+    function hasValidReplenishmentDeliveryFields() {
+      return request.resource.data.deliveredQty is number &&
+        request.resource.data.deliveredQty > 0 &&
+        request.resource.data.deliveredLotNumber is string &&
+        request.resource.data.deliveredLotNumber.size() > 0 &&
+        request.resource.data.deliveredByName is string &&
+        request.resource.data.deliveredByName.size() > 0 &&
+        request.resource.data.deliveredAt == request.time;
+    }
+
+    function isValidReplenishmentReviewTransition() {
+      let prev = resource.data.status;
+      let next = request.resource.data.status;
+      return (
+          (prev in ['pendente', 'em_analise'] &&
+           next in ['em_analise', 'aprovada', 'parcial', 'recusada']) ||
+          (prev in ['aprovada', 'parcial'] && next == 'recusada')
+        ) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'status', 'approvedQty', 'adminNotes', 'approvedByUid', 'approvedAt', 'updatedAt'
+        ]) &&
+        request.resource.data.approvedByUid == request.auth.uid &&
+        request.resource.data.approvedAt == request.time &&
+        (
+          (next == 'em_analise' &&
+           request.resource.data.approvedQty == null) ||
+          (next == 'recusada' &&
+           request.resource.data.approvedQty == 0 &&
+           request.resource.data.adminNotes is string &&
+           request.resource.data.adminNotes.size() > 0) ||
+          (next in ['aprovada', 'parcial'] &&
+           request.resource.data.approvedQty is number &&
+           request.resource.data.approvedQty > 0)
+        );
+    }
+
+    function isValidReplenishmentDeliveryTransition() {
+      return resource.data.status in ['aprovada', 'parcial'] &&
+        request.resource.data.status == 'entregue' &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'status', 'deliveredQty', 'deliveredLotNumber', 'deliveredExpiryDate',
+          'deliveredByName', 'deliveredAt', 'updatedAt'
+        ]) &&
+        hasValidReplenishmentDeliveryFields();
+    }
+
+    function isValidReplenishmentDirectDeliveryTransition() {
+      return resource.data.status in ['pendente', 'em_analise'] &&
+        request.resource.data.status == 'entregue' &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'status', 'approvedQty', 'adminNotes', 'approvedByUid', 'approvedAt',
+          'deliveredQty', 'deliveredLotNumber', 'deliveredExpiryDate',
+          'deliveredByName', 'deliveredAt', 'updatedAt'
+        ]) &&
+        request.resource.data.approvedQty is number &&
+        request.resource.data.approvedQty > 0 &&
+        request.resource.data.approvedByUid == request.auth.uid &&
+        request.resource.data.approvedAt == request.time &&
+        hasValidReplenishmentDeliveryFields();
+    }
+
+    function isValidAdmReplenishmentTransition() {
+      return isValidReplenishmentReviewTransition() ||
+        isValidReplenishmentDeliveryTransition() ||
+        isValidReplenishmentDirectDeliveryTransition();
+    }
+
+    // Single-fetch RBAC guards (1-3 get/exists calls per rule evaluation)
+    function isAdmMaster() {
+      return isAuthenticated() && (
+        exists(userProfilePath())
+          ? isProfileAdmMaster(get(userProfilePath()).data)
+          : isBootstrapAdmin()
+      );
+    }
+
+    function isActiveUser() {
+      return isAuthenticated() && (
+        exists(userProfilePath())
+          ? isProfileActive(get(userProfilePath()).data)
+          : isBootstrapAdmin()
+      );
+    }
+
+    function canReadWard(wardId) {
+      return isAuthenticated() && (
+        exists(userProfilePath())
+          ? canProfileAccessWard(get(userProfilePath()).data, wardId)
+          : isBootstrapAdmin()
+      );
+    }
+
+    function canProfileReadWardResource(profile) {
+      return isProfileAdmMaster(profile) ||
+        (isProfileWardUser(profile) && resource.data.wardId == profile.wardId);
+    }
+
+    function canReadWardResource() {
+      return isAuthenticated() && (
+        exists(userProfilePath())
+          ? canProfileReadWardResource(get(userProfilePath()).data)
+          : isBootstrapAdmin()
+      );
+    }
+
+    // Subcollection operation guards:
+    // - ADM MASTER requires parent ward doc to exist (prevents orphaned subcollections)
+    // - Ward user requires matching wardId and ward.active == true (fail-closed if ward missing)
+    function canProfileOperateWardSubcollection(profile, wardId) {
+      return (isProfileAdmMaster(profile) && exists(wardPath(wardId))) ||
+        (isProfileWardUser(profile) &&
+         profile.wardId == wardId &&
+         get(wardPath(wardId)).data.active == true);
+    }
+
+    function canOperateWardSubcollection(wardId) {
+      return isValidWardId(wardId) &&
+        isAuthenticated() && (
+          exists(userProfilePath())
+            ? canProfileOperateWardSubcollection(get(userProfilePath()).data, wardId)
+            : (isBootstrapAdmin() && exists(wardPath(wardId)))
+        );
+    }
+
+    function canProfileUpdateWardDoc(profile, wardId) {
+      return isProfileAdmMaster(profile) ||
+        (isProfileWardUser(profile) &&
+         profile.wardId == wardId &&
+         resource.data.active == true &&
+         isValidWardShiftPointerTransition(wardId));
+    }
+
+    function canUpdateWardDoc(wardId) {
+      return isValidWardId(wardId) &&
+        isAuthenticated() && (
+          exists(userProfilePath())
+            ? canProfileUpdateWardDoc(get(userProfilePath()).data, wardId)
+            : isBootstrapAdmin()
+        );
+    }
+
+    function canProfileUpdateWardProduct(profile, wardId) {
+      return (isProfileAdmMaster(profile) && exists(wardPath(wardId))) ||
+        (isProfileWardUser(profile) &&
+         profile.wardId == wardId &&
+         request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+           'closedQty', 'openedQty', 'fractionatedQty', 'totalQty', 'updatedAt'
+         ]) &&
+         request.resource.data.get('receivedQtyOverride', null) == resource.data.get('receivedQtyOverride', null) &&
+         get(wardPath(wardId)).data.active == true);
+    }
+
+    function canUpdateWardProduct(wardId) {
+      return isValidWardId(wardId) &&
+        isAuthenticated() && (
+          exists(userProfilePath())
+            ? canProfileUpdateWardProduct(get(userProfilePath()).data, wardId)
+            : (isBootstrapAdmin() && exists(wardPath(wardId)))
+        );
+    }
+
+    function canProfileCreateShift(profile, wardId) {
+      return (isProfileAdmMaster(profile) && exists(wardPath(wardId))) ||
+        (isProfileWardUser(profile) &&
+         profile.wardId == wardId &&
+         request.resource.data.openedByTechId != 'ADM_MASTER' &&
+         get(wardPath(wardId)).data.active == true);
+    }
+
+    function canCreateShift(wardId) {
+      return isValidWardId(wardId) &&
+        isAuthenticated() && (
+          exists(userProfilePath())
+            ? canProfileCreateShift(get(userProfilePath()).data, wardId)
+            : (isBootstrapAdmin() && exists(wardPath(wardId)))
+        );
+    }
+
+    function canProfileUpdateShift(profile, wardId) {
+      return (isProfileAdmMaster(profile) && exists(wardPath(wardId))) ||
+        (isProfileWardUser(profile) &&
+         profile.wardId == wardId &&
+         request.resource.data.closedByTechId != 'ADM_MASTER' &&
+         get(wardPath(wardId)).data.active == true);
+    }
+
+    function canUpdateShift(wardId) {
+      return isValidWardId(wardId) &&
+        isAuthenticated() && (
+          exists(userProfilePath())
+            ? canProfileUpdateShift(get(userProfilePath()).data, wardId)
+            : (isBootstrapAdmin() && exists(wardPath(wardId)))
+        );
+    }
+
+    function canProfileCreateMovement(profile, wardId) {
+      return (isProfileAdmMaster(profile) && exists(wardPath(wardId))) ||
+        (isProfileWardUser(profile) &&
+         profile.wardId == wardId &&
+         !(request.resource.data.type in ['transferencia_saida', 'transferencia_entrada']) &&
+         request.resource.data.technicianId != 'ADM_MASTER' &&
+         get(wardPath(wardId)).data.active == true);
+    }
+
+    function canCreateMovement(wardId) {
+      return isValidWardId(wardId) &&
+        isAuthenticated() && (
+          exists(userProfilePath())
+            ? canProfileCreateMovement(get(userProfilePath()).data, wardId)
+            : (isBootstrapAdmin() && exists(wardPath(wardId)))
+        );
+    }
+
+    function canProfileCreatePhysicalAudit(profile, wardId) {
+      return (isProfileAdmMaster(profile) && exists(wardPath(wardId))) ||
+        (isProfileWardUser(profile) &&
+         profile.wardId == wardId &&
+         request.resource.data.technicianId != 'ADM_MASTER' &&
+         get(wardPath(wardId)).data.active == true);
+    }
+
+    function canCreatePhysicalAudit(wardId) {
+      return isValidWardId(wardId) &&
+        isAuthenticated() && (
+          exists(userProfilePath())
+            ? canProfileCreatePhysicalAudit(get(userProfilePath()).data, wardId)
+            : (isBootstrapAdmin() && exists(wardPath(wardId)))
+        );
+    }
+
+    function canProfileReadTechnician(profile) {
+      return isProfileAdmMaster(profile) ||
+        (isProfileWardUser(profile) && profile.wardId in resource.data.authorizedWards);
+    }
+
+    function canReadTechnician() {
+      return isAuthenticated() && (
+        exists(userProfilePath())
+          ? canProfileReadTechnician(get(userProfilePath()).data)
+          : isBootstrapAdmin()
+      );
+    }
+
+    function canProfileUpdateTechnician(profile) {
+      return isProfileAdmMaster(profile) ||
+        (isProfileWardUser(profile) &&
+         profile.wardId in resource.data.authorizedWards &&
+         resource.data.active == true &&
+         request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+           'failedPinAttempts', 'lockedUntil', 'lastFailedAt', 'updatedAt'
+         ]) &&
+         get(wardPath(profile.wardId)).data.active == true);
+    }
+
+    function canUpdateTechnician() {
+      return isAuthenticated() && (
+        exists(userProfilePath())
+          ? canProfileUpdateTechnician(get(userProfilePath()).data)
+          : isBootstrapAdmin()
+      );
+    }
+
+    function canProfileCreateReplenishment(profile, data) {
+      return isProfileAdmMaster(profile) ||
+        (isProfileWardUser(profile) &&
+         profile.wardId == data.wardId &&
+         data.requestedByTechId != 'ADM_MASTER' &&
+         get(wardPath(data.wardId)).data.active == true);
+    }
+
+    function canCreateReplenishment(data) {
+      return isAuthenticated() && (
+        exists(userProfilePath())
+          ? canProfileCreateReplenishment(get(userProfilePath()).data, data)
+          : isBootstrapAdmin()
+      );
+    }
+
+    function canProfileUpdateReplenishment(profile) {
+      return (isProfileAdmMaster(profile) && isValidAdmReplenishmentTransition()) ||
+        (isProfileWardUser(profile) &&
+         profile.wardId == resource.data.wardId &&
+         isValidReplenishmentDeliveryTransition() &&
+         get(wardPath(resource.data.wardId)).data.active == true);
+    }
+
+    function canUpdateReplenishment() {
+      return isAuthenticated() && (
+        exists(userProfilePath())
+          ? canProfileUpdateReplenishment(get(userProfilePath()).data)
+          : (isBootstrapAdmin() && isValidAdmReplenishmentTransition())
+      );
+    }
+
+    function canProfileOperateWardDoc(profile, wardId) {
+      return isProfileAdmMaster(profile) ||
+        (isProfileWardUser(profile) &&
+         profile.wardId == wardId &&
+         get(wardPath(wardId)).data.active == true);
+    }
+
+    function canWriteWardScopedDoc(wardId) {
+      return isValidWardId(wardId) &&
+        isAuthenticated() && (
+          exists(userProfilePath())
+            ? canProfileOperateWardDoc(get(userProfilePath()).data, wardId)
+            : isBootstrapAdmin()
+        );
+    }
+
+    function canProfileCreateAuditLog(profile, data) {
+      return (isProfileAdmMaster(profile) &&
+              data.userRole == 'adm_master' &&
+              (data.wardId == 'ADM' || isValidWardId(data.wardId))) ||
+        (isProfileWardUser(profile) &&
+         data.userRole == 'ward' &&
+         data.wardId == profile.wardId &&
+         data.technicianId != 'ADM_MASTER' &&
+         get(wardPath(profile.wardId)).data.active == true);
+    }
+
+    function canCreateAuditLog(data) {
+      return isAuthenticated() &&
+        data.userUid == request.auth.uid && (
+          exists(userProfilePath())
+            ? canProfileCreateAuditLog(get(userProfilePath()).data, data)
+            : (isBootstrapAdmin() &&
+               data.userRole == 'adm_master' &&
+               (data.wardId == 'ADM' || isValidWardId(data.wardId)))
+        );
+    }
+
+    function canProfileReadOperationLock(profile) {
+      return isProfileAdmMaster(profile) ||
+        (isProfileWardUser(profile) && (resource == null || resource.data.wardId == profile.wardId));
+    }
+
+    function canReadOperationLock() {
+      return isAuthenticated() && (
+        exists(userProfilePath())
+          ? canProfileReadOperationLock(get(userProfilePath()).data)
+          : isBootstrapAdmin()
+      );
+    }
+
+    // ===============================================================
+    // Domain Validators (Used on BOTH create and update)
+    // ===============================================================
+
+    function isValidUserProfile(data, uid) {
+      let allowed = ['uid', 'role', 'wardId', 'displayName', 'email', 'active', 'createdAt', 'updatedAt'];
+      return hasOnlyAllowedFields(allowed) &&
+        hasRequiredFields(allowed) &&
+        data.uid is string && data.uid == uid && data.uid.size() >= 1 && data.uid.size() <= 128 &&
+        data.role in ['adm_master', 'ward'] &&
+        ((data.role == 'adm_master' && data.wardId == null) ||
+         (data.role == 'ward' && isValidWardId(data.wardId))) &&
+        isStringWithLength(data.displayName, 1, 120) &&
+        isValidEmail(data.email) &&
+        data.active is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidExpiryDaysList(days) {
+      return isValidList(days, 10) &&
+        days.size() >= 1 &&
+        days[0] is int && days[0] > 0 && days[0] <= 3650 &&
+        (days.size() < 2 || (days[1] is int && days[1] > 0 && days[1] <= 3650)) &&
+        (days.size() < 3 || (days[2] is int && days[2] > 0 && days[2] <= 3650)) &&
+        (days.size() < 4 || (days[3] is int && days[3] > 0 && days[3] <= 3650)) &&
+        (days.size() < 5 || (days[4] is int && days[4] > 0 && days[4] <= 3650)) &&
+        (days.size() < 6 || (days[5] is int && days[5] > 0 && days[5] <= 3650)) &&
+        (days.size() < 7 || (days[6] is int && days[6] > 0 && days[6] <= 3650)) &&
+        (days.size() < 8 || (days[7] is int && days[7] > 0 && days[7] <= 3650)) &&
+        (days.size() < 9 || (days[8] is int && days[8] > 0 && days[8] <= 3650)) &&
+        (days.size() < 10 || (days[9] is int && days[9] > 0 && days[9] <= 3650));
+    }
+
+    function isValidSystemSettings(data) {
+      let allowed = [
+        'institutionName', 'expiryAlertDays', 'inactivityTimeoutMinutes',
+        'maxPinAttempts', 'pinLockoutMinutes', 'lastBackupAt', 'updatedAt'
+      ];
+      return hasOnlyAllowedFields(allowed) &&
+        hasRequiredFields(allowed) &&
+        isStringWithLength(data.institutionName, 1, 120) &&
+        isValidExpiryDaysList(data.expiryAlertDays) &&
+        data.inactivityTimeoutMinutes is int && data.inactivityTimeoutMinutes >= 1 && data.inactivityTimeoutMinutes <= 1440 &&
+        data.maxPinAttempts is int && data.maxPinAttempts >= 1 && data.maxPinAttempts <= 20 &&
+        data.pinLockoutMinutes is int && data.pinLockoutMinutes >= 1 && data.pinLockoutMinutes <= 1440 &&
+        (data.lastBackupAt == null || data.lastBackupAt is timestamp) &&
+        data.updatedAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidCategory(data) {
+      let allowed = ['name', 'slug', 'typeGroup', 'active', 'createdAt'];
+      return hasOnlyAllowedFields(allowed) &&
+        hasRequiredFields(allowed) &&
+        isStringWithLength(data.name, 1, 100) &&
+        isStringWithLength(data.slug, 1, 100) &&
+        isValidTypeGroup(data.typeGroup) &&
+        data.active is bool &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidCatalogProduct(data) {
+      let required = [
+        'name', 'internalCode', 'identification', 'categoryId', 'categoryName',
+        'typeGroup', 'description', 'defaultUnit', 'manufacturer',
+        'requiresBatchControl', 'requiresOpenClosedControl',
+        'defaultShelfLifeAfterOpenHours', 'active', 'createdAt', 'updatedAt'
+      ];
+      let allowed = [
+        'name', 'internalCode', 'identification', 'categoryId', 'categoryName',
+        'typeGroup', 'description', 'defaultUnit', 'manufacturer',
+        'defaultLotNumber', 'defaultExpiryDate',
+        'requiresBatchControl', 'requiresOpenClosedControl',
+        'defaultShelfLifeAfterOpenHours', 'active', 'createdAt', 'updatedAt'
+      ];
+      return hasOnlyAllowedFields(allowed) &&
+        hasRequiredFields(required) &&
+        isStringWithLength(data.name, 1, 180) &&
+        isStringWithLength(data.internalCode, 1, 60) &&
+        isStringWithLength(data.identification, 0, 120) &&
+        isStringWithLength(data.categoryId, 1, 100) &&
+        isStringWithLength(data.categoryName, 1, 100) &&
+        isValidTypeGroup(data.typeGroup) &&
+        isStringWithLength(data.description, 0, 1000) &&
+        isStringWithLength(data.defaultUnit, 1, 20) &&
+        isStringWithLength(data.manufacturer, 0, 120) &&
+        (!('defaultLotNumber' in data) || isStringWithLength(data.defaultLotNumber, 0, 80)) &&
+        (!('defaultExpiryDate' in data) || isValidOptionalDateOnlyString(data.defaultExpiryDate)) &&
+        data.requiresBatchControl is bool &&
+        data.requiresOpenClosedControl is bool &&
+        (data.defaultShelfLifeAfterOpenHours == null || isPositiveBoundedNumber(data.defaultShelfLifeAfterOpenHours, 87600)) &&
+        data.active is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidActiveShiftSummary(summary) {
+      let keys = ['shiftName', 'openedByTechName', 'startedAtIso'];
+      return summary == null || (
+        isValidMap(summary, keys) &&
+        summary.keys().hasAll(keys) &&
+        isStringWithLength(summary.shiftName, 1, 80) &&
+        isStringWithLength(summary.openedByTechName, 1, 120) &&
+        isStringWithLength(summary.startedAtIso, 10, 40)
+      );
+    }
+
+    function isValidWard(data, wardId) {
+      let allowed = [
+        'id', 'code', 'name', 'identification', 'description', 'active',
+        'authUid', 'authEmail', 'activeShiftId', 'activeShiftSummary',
+        'createdAt', 'updatedAt'
+      ];
+      return isValidWardId(wardId) &&
+        hasOnlyAllowedFields(allowed) &&
+        hasRequiredFields(allowed) &&
+        data.id is string && data.id == wardId &&
+        isStringWithLength(data.code, 1, 20) &&
+        isStringWithLength(data.name, 1, 100) &&
+        isStringWithLength(data.identification, 0, 150) &&
+        isStringWithLength(data.description, 0, 500) &&
+        data.active is bool &&
+        isStringWithLength(data.authUid, 1, 128) &&
+        isValidEmail(data.authEmail) &&
+        isNullableString(data.activeShiftId, 1, 128) &&
+        isValidActiveShiftSummary(data.activeShiftSummary) &&
+        ((data.activeShiftId == null && data.activeShiftSummary == null) ||
+         (data.activeShiftId is string && data.activeShiftSummary is map)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidWardProduct(data, wardId, productId) {
+      let required = [
+        'wardId', 'catalogProductId', 'productName', 'internalCode', 'categoryId',
+        'categoryName', 'typeGroup', 'unit', 'initialQuantity', 'minStock', 'maxStock',
+        'trackOpenClosed', 'trackBatchExpiry', 'openedShelfLifeHours',
+        'active', 'archivedFromActiveList', 'closedQty', 'openedQty',
+        'fractionatedQty', 'totalQty', 'createdAt', 'updatedAt'
+      ];
+      let allowed = [
+        'wardId', 'catalogProductId', 'productName', 'internalCode', 'categoryId',
+        'categoryName', 'typeGroup', 'unit', 'initialQuantity', 'minStock', 'maxStock',
+        'trackOpenClosed', 'trackBatchExpiry', 'openedShelfLifeHours',
+        'active', 'archivedFromActiveList', 'closedQty', 'openedQty',
+        'fractionatedQty', 'totalQty', 'receivedQtyOverride', 'createdAt', 'updatedAt'
+      ];
+      return isValidWardId(wardId) &&
+        hasOnlyAllowedFields(allowed) &&
+        hasRequiredFields(required) &&
+        data.wardId is string && data.wardId == wardId &&
+        data.catalogProductId is string && data.catalogProductId == productId &&
+        isStringWithLength(data.productName, 1, 180) &&
+        isStringWithLength(data.internalCode, 0, 60) &&
+        isStringWithLength(data.categoryId, 1, 100) &&
+        isStringWithLength(data.categoryName, 1, 100) &&
+        isValidTypeGroup(data.typeGroup) &&
+        isStringWithLength(data.unit, 1, 20) &&
+        isNonNegativeBoundedNumber(data.initialQuantity, 10000000) &&
+        isNonNegativeBoundedNumber(data.minStock, 10000000) &&
+        isNonNegativeBoundedNumber(data.maxStock, 10000000) &&
+        data.maxStock >= data.minStock &&
+        data.trackOpenClosed is bool &&
+        data.trackBatchExpiry is bool &&
+        (data.openedShelfLifeHours == null || isPositiveBoundedNumber(data.openedShelfLifeHours, 87600)) &&
+        data.active is bool &&
+        data.archivedFromActiveList is bool &&
+        isNonNegativeBoundedNumber(data.closedQty, 10000000) &&
+        isNonNegativeBoundedNumber(data.openedQty, 10000000) &&
+        isNonNegativeBoundedNumber(data.fractionatedQty, 10000000) &&
+        isNonNegativeBoundedNumber(data.totalQty, 10000000) &&
+        math.abs((data.closedQty + data.openedQty) - data.totalQty) < 0.01 &&
+        (!('receivedQtyOverride' in data) ||
+         data.receivedQtyOverride == null ||
+         isNonNegativeBoundedNumber(data.receivedQtyOverride, 10000000)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidInventoryLot(data, wardId) {
+      let allowed = [
+        'wardId', 'catalogProductId', 'productName', 'internalCode', 'unit',
+        'lotNumber', 'expiryDate', 'closedQty', 'openedQty', 'fractionatedQty',
+        'totalQty', 'openedAt', 'openedExpiresAt', 'status', 'notes',
+        'createdAt', 'updatedAt'
+      ];
+      return isValidWardId(wardId) &&
+        hasOnlyAllowedFields(allowed) &&
+        hasRequiredFields(allowed) &&
+        data.wardId is string && data.wardId == wardId &&
+        isStringWithLength(data.catalogProductId, 1, 128) &&
+        isStringWithLength(data.productName, 1, 180) &&
+        isStringWithLength(data.internalCode, 0, 60) &&
+        isStringWithLength(data.unit, 1, 20) &&
+        isStringWithLength(data.lotNumber, 1, 80) &&
+        isValidOptionalDateOnlyString(data.expiryDate) &&
+        isNonNegativeBoundedNumber(data.closedQty, 10000000) &&
+        isNonNegativeBoundedNumber(data.openedQty, 10000000) &&
+        isNonNegativeBoundedNumber(data.fractionatedQty, 10000000) &&
+        isNonNegativeBoundedNumber(data.totalQty, 10000000) &&
+        math.abs((data.closedQty + data.openedQty) - data.totalQty) < 0.01 &&
+        (data.openedAt == null || data.openedAt is timestamp) &&
+        (data.openedExpiresAt == null || data.openedExpiresAt is timestamp) &&
+        data.status in ['active', 'depleted', 'discarded'] &&
+        isStringWithLength(data.notes, 0, 500) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidTechSessionEntry(entry) {
+      let keys = ['techId', 'techName', 'verifiedAt'];
+      return isValidMap(entry, keys) &&
+        entry.keys().hasAll(keys) &&
+        isStringWithLength(entry.techId, 1, 128) &&
+        entry.techId != 'ADM_MASTER' &&
+        isStringWithLength(entry.techName, 1, 120) &&
+        isStringWithLength(entry.verifiedAt, 10, 40);
+    }
+
+    function isValidTechSessionsList(sessions) {
+      return isValidList(sessions, 10) &&
+        sessions.size() >= 1 &&
+        isValidTechSessionEntry(sessions[0]) &&
+        (sessions.size() < 2 || isValidTechSessionEntry(sessions[1])) &&
+        (sessions.size() < 3 || isValidTechSessionEntry(sessions[2])) &&
+        (sessions.size() < 4 || isValidTechSessionEntry(sessions[3])) &&
+        (sessions.size() < 5 || isValidTechSessionEntry(sessions[4])) &&
+        (sessions.size() < 6 || isValidTechSessionEntry(sessions[5])) &&
+        (sessions.size() < 7 || isValidTechSessionEntry(sessions[6])) &&
+        (sessions.size() < 8 || isValidTechSessionEntry(sessions[7])) &&
+        (sessions.size() < 9 || isValidTechSessionEntry(sessions[8])) &&
+        (sessions.size() < 10 || isValidTechSessionEntry(sessions[9]));
+    }
+
+    function isValidShift(data, wardId) {
+      let allowed = [
+        'wardId', 'shiftType', 'status', 'openedAt', 'openedByTechId',
+        'openedByTechName', 'closedAt', 'closedByTechId', 'closedByTechName',
+        'handoverCheckedBy', 'handoverNotes', 'summaryStats', 'activeTechSessions'
+      ];
+      let statsKeys = ['totalMovements', 'totalConsumedUnits', 'distinctProductsCount'];
+      return isValidWardId(wardId) &&
+        hasOnlyAllowedFields(allowed) &&
+        hasRequiredFields(allowed) &&
+        data.wardId is string && data.wardId == wardId &&
+        isStringWithLength(data.shiftType, 1, 80) &&
+        data.status in ['open', 'closed'] &&
+        data.openedAt is timestamp &&
+        isStringWithLength(data.openedByTechId, 1, 128) &&
+        isStringWithLength(data.openedByTechName, 1, 120) &&
+        (data.closedAt == null || data.closedAt is timestamp) &&
+        isNullableString(data.closedByTechId, 1, 128) &&
+        isNullableString(data.closedByTechName, 1, 120) &&
+        isStringWithLength(data.handoverCheckedBy, 0, 120) &&
+        isStringWithLength(data.handoverNotes, 0, 1000) &&
+        isValidMap(data.summaryStats, statsKeys) &&
+        data.summaryStats.keys().hasAll(statsKeys) &&
+        data.summaryStats.totalMovements is int && data.summaryStats.totalMovements >= 0 && data.summaryStats.totalMovements <= 1000000 &&
+        isNonNegativeBoundedNumber(data.summaryStats.totalConsumedUnits, 10000000) &&
+        data.summaryStats.distinctProductsCount is int && data.summaryStats.distinctProductsCount >= 0 && data.summaryStats.distinctProductsCount <= 100000 &&
+        isValidTechSessionsList(data.activeTechSessions);
+    }
+
+    function isValidMovement(data, wardId) {
+      let allowed = [
+        'operationKey', 'wardId', 'wardName', 'catalogProductId', 'productName',
+        'internalCode', 'categoryName', 'unit', 'lotId', 'lotNumber', 'expiryDate',
+        'type', 'stateAction', 'quantity', 'previousTotal', 'newTotal',
+        'previousClosed', 'newClosed', 'previousOpened', 'newOpened',
+        'shiftId', 'shiftLabel', 'technicianId', 'technicianName',
+        'technicianProfessionalId', 'observation', 'reversedMovementId',
+        'isReversed', 'reversedBy', 'reversedAt', 'createdByUid', 'createdAt'
+      ];
+      return isValidWardId(wardId) &&
+        hasOnlyAllowedFields(allowed) &&
+        hasRequiredFields(allowed) &&
+        isStringWithLength(data.operationKey, 1, 128) &&
+        data.wardId is string && data.wardId == wardId &&
+        isStringWithLength(data.wardName, 1, 100) &&
+        isStringWithLength(data.catalogProductId, 1, 128) &&
+        isStringWithLength(data.productName, 1, 180) &&
+        isStringWithLength(data.internalCode, 0, 60) &&
+        isStringWithLength(data.categoryName, 0, 100) &&
+        isStringWithLength(data.unit, 1, 20) &&
+        isStringWithLength(data.lotId, 1, 128) &&
+        isStringWithLength(data.lotNumber, 1, 80) &&
+        isValidOptionalDateOnlyString(data.expiryDate) &&
+        data.type in [
+          'entrada', 'consumo', 'ajuste', 'perda', 'descarte',
+          'transferencia_saida', 'transferencia_entrada', 'estorno'
+        ] &&
+        data.stateAction in [
+          'closed_in', 'opened_in', 'closed_out', 'opened_out',
+          'open_unit', 'fraction_out', 'auto_out', 'discard_all_or_partial', 'adjustment'
+        ] &&
+        (((data.type == 'consumo' && data.stateAction == 'opened_out') || data.type == 'estorno')
+          ? isNonNegativeBoundedNumber(data.quantity, 1000000)
+          : isPositiveBoundedNumber(data.quantity, 1000000)) &&
+        isNonNegativeBoundedNumber(data.previousTotal, 10000000) &&
+        isNonNegativeBoundedNumber(data.newTotal, 10000000) &&
+        isNonNegativeBoundedNumber(data.previousClosed, 10000000) &&
+        isNonNegativeBoundedNumber(data.newClosed, 10000000) &&
+        isNonNegativeBoundedNumber(data.previousOpened, 10000000) &&
+        isNonNegativeBoundedNumber(data.newOpened, 10000000) &&
+        isNullableString(data.shiftId, 1, 128) &&
+        isStringWithLength(data.shiftLabel, 0, 150) &&
+        isStringWithLength(data.technicianId, 1, 128) &&
+        isStringWithLength(data.technicianName, 1, 120) &&
+        isStringWithLength(data.technicianProfessionalId, 0, 80) &&
+        isStringWithLength(data.observation, 0, 1500) &&
+        isNullableString(data.reversedMovementId, 1, 128) &&
+        ((data.type == 'estorno' && data.reversedMovementId is string) ||
+         (data.type != 'estorno' && data.reversedMovementId == null)) &&
+        data.isReversed is bool &&
+        isNullableString(data.reversedBy, 1, 120) &&
+        (data.reversedAt == null || data.reversedAt is timestamp) &&
+        isStringWithLength(data.createdByUid, 1, 128) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidPhysicalAudit(data, wardId) {
+      let allowed = [
+        'wardId', 'wardName', 'catalogProductId', 'productName', 'unit',
+        'lotId', 'lotNumber', 'systemQty', 'physicalQty', 'difference',
+        'justification', 'technicianId', 'technicianName', 'status',
+        'reviewedBy', 'reviewedAt', 'reviewNotes', 'createdAt'
+      ];
+      return isValidWardId(wardId) &&
+        hasOnlyAllowedFields(allowed) &&
+        hasRequiredFields(allowed) &&
+        data.wardId is string && data.wardId == wardId &&
+        isStringWithLength(data.wardName, 1, 100) &&
+        isStringWithLength(data.catalogProductId, 1, 128) &&
+        isStringWithLength(data.productName, 1, 180) &&
+        isStringWithLength(data.unit, 1, 20) &&
+        isNullableString(data.lotId, 1, 128) &&
+        isStringWithLength(data.lotNumber, 1, 80) &&
+        isNonNegativeBoundedNumber(data.systemQty, 10000000) &&
+        isNonNegativeBoundedNumber(data.physicalQty, 10000000) &&
+        data.difference is number &&
+        data.difference >= -10000000 && data.difference <= 10000000 &&
+        math.abs((data.physicalQty - data.systemQty) - data.difference) < 0.01 &&
+        isStringWithLength(data.justification, 0, 1000) &&
+        (data.difference == 0 || data.justification.size() > 0) &&
+        isStringWithLength(data.technicianId, 1, 128) &&
+        isStringWithLength(data.technicianName, 1, 120) &&
+        data.status in ['matched', 'pending_review', 'approved_adjusted', 'rejected'] &&
+        isNullableString(data.reviewedBy, 1, 120) &&
+        (data.reviewedAt == null || data.reviewedAt is timestamp) &&
+        isStringWithLength(data.reviewNotes, 0, 1000) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidTechnician(data) {
+      let allowed = [
+        'fullName', 'professionalId', 'photoDataUrl', 'authorizedWards',
+        'pinHash', 'pinSalt', 'failedPinAttempts', 'lockedUntil',
+        'lastFailedAt', 'active', 'createdAt', 'updatedAt'
+      ];
+      return hasOnlyAllowedFields(allowed) &&
+        hasRequiredFields(allowed) &&
+        isStringWithLength(data.fullName, 1, 120) &&
+        isStringWithLength(data.professionalId, 0, 80) &&
+        data.photoDataUrl is string &&
+        data.photoDataUrl.size() <= 150000 &&
+        (data.photoDataUrl == '' ||
+         data.photoDataUrl.matches("^data:image/(jpeg|jpg|png|webp);base64,.*")) &&
+        isValidList(data.authorizedWards, 7) &&
+        data.authorizedWards.size() >= 1 &&
+        data.authorizedWards.hasOnly(validWardIds()) &&
+        data.pinHash is string && data.pinHash.size() == 64 &&
+        data.pinHash.matches("^[0-9a-f]{64}$") &&
+        data.pinSalt is string && data.pinSalt.size() == 32 &&
+        data.pinSalt.matches("^[0-9a-f]{32}$") &&
+        data.failedPinAttempts is int && data.failedPinAttempts >= 0 && data.failedPinAttempts <= 20 &&
+        (data.lockedUntil == null || data.lockedUntil is timestamp) &&
+        (data.lastFailedAt == null || data.lastFailedAt is timestamp) &&
+        data.active is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidReplenishmentRequest(data) {
+      let required = [
+        'wardId', 'wardName', 'catalogProductId', 'productName', 'internalCode',
+        'unit', 'requestedQty', 'approvedQty', 'deliveredQty', 'reason',
+        'priority', 'requestedByTechId', 'requestedByName', 'status',
+        'adminNotes', 'approvedByUid', 'approvedAt', 'deliveredLotNumber',
+        'deliveredExpiryDate', 'deliveredByName', 'deliveredAt',
+        'createdAt', 'updatedAt'
+      ];
+      let allowed = [
+        'wardId', 'wardName', 'catalogProductId', 'productName', 'internalCode',
+        'unit', 'requestedQty', 'approvedQty', 'deliveredQty', 'reason',
+        'priority', 'requestedByTechId', 'requestedByName', 'status',
+        'adminNotes', 'approvedByUid', 'approvedAt', 'deliveredLotNumber',
+        'deliveredExpiryDate', 'deliveredByName', 'deliveredAt',
+        'attachmentPhotoDataUrl', 'createdAt', 'updatedAt'
+      ];
+      return hasOnlyAllowedFields(allowed) &&
+        hasRequiredFields(required) &&
+        isValidWardId(data.wardId) &&
+        isStringWithLength(data.wardName, 1, 100) &&
+        isStringWithLength(data.catalogProductId, 1, 128) &&
+        isStringWithLength(data.productName, 1, 180) &&
+        isStringWithLength(data.internalCode, 0, 60) &&
+        isStringWithLength(data.unit, 1, 20) &&
+        isPositiveBoundedNumber(data.requestedQty, 1000000) &&
+        (data.approvedQty == null || isNonNegativeBoundedNumber(data.approvedQty, 1000000)) &&
+        (data.deliveredQty == null || isPositiveBoundedNumber(data.deliveredQty, 1000000)) &&
+        isStringWithLength(data.reason, 1, 1000) &&
+        data.priority in ['baixa', 'normal', 'alta', 'urgente'] &&
+        isStringWithLength(data.requestedByTechId, 1, 128) &&
+        isStringWithLength(data.requestedByName, 1, 120) &&
+        data.status in ['pendente', 'em_analise', 'aprovada', 'parcial', 'recusada', 'entregue'] &&
+        isStringWithLength(data.adminNotes, 0, 1000) &&
+        isNullableString(data.approvedByUid, 1, 128) &&
+        (data.approvedAt == null || data.approvedAt is timestamp) &&
+        isStringWithLength(data.deliveredLotNumber, 0, 80) &&
+        isValidOptionalDateOnlyString(data.deliveredExpiryDate) &&
+        isStringWithLength(data.deliveredByName, 0, 120) &&
+        (data.deliveredAt == null || data.deliveredAt is timestamp) &&
+        (!('attachmentPhotoDataUrl' in data) ||
+         (data.attachmentPhotoDataUrl is string &&
+          data.attachmentPhotoDataUrl.size() <= 280000 &&
+          (data.attachmentPhotoDataUrl == '' ||
+           data.attachmentPhotoDataUrl.matches("^data:image/(jpeg|jpg|png|webp);base64,.*")))) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidAlert(data) {
+      let allowed = [
+        'wardId', 'wardName', 'type', 'severity', 'title', 'message',
+        'relatedEntityId', 'relatedProductId', 'daysToExpire',
+        'acknowledged', 'acknowledgedBy', 'acknowledgedAt', 'createdAt', 'updatedAt'
+      ];
+      return hasOnlyAllowedFields(allowed) &&
+        hasRequiredFields(allowed) &&
+        isValidWardId(data.wardId) &&
+        isStringWithLength(data.wardName, 1, 100) &&
+        data.type in [
+          'estoque_zerado', 'estoque_baixo', 'produto_vencido', 'validade_proxima',
+          'divergencia', 'descarte', 'solicitacao_reposicao', 'movimentacao_importante'
+        ] &&
+        data.severity in ['critical', 'warning', 'info'] &&
+        isStringWithLength(data.title, 1, 220) &&
+        isStringWithLength(data.message, 1, 1000) &&
+        isNullableString(data.relatedEntityId, 1, 128) &&
+        isNullableString(data.relatedProductId, 1, 128) &&
+        (data.daysToExpire == null ||
+         (data.daysToExpire is int && data.daysToExpire >= -36500 && data.daysToExpire <= 36500)) &&
+        data.acknowledged is bool &&
+        isNullableString(data.acknowledgedBy, 1, 120) &&
+        (data.acknowledgedAt == null || data.acknowledgedAt is timestamp) &&
+        ((data.acknowledged == false && data.acknowledgedBy == null && data.acknowledgedAt == null) ||
+         (data.acknowledged == true && data.acknowledgedBy is string && data.acknowledgedAt is timestamp)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidAuditLog(data) {
+      let allowed = [
+        'operationId', 'wardId', 'wardName', 'userUid', 'userRole',
+        'technicianId', 'technicianName', 'productId', 'productName',
+        'previousQty', 'newQty', 'operationType', 'justification', 'details', 'createdAt'
+      ];
+      return hasOnlyAllowedFields(allowed) &&
+        hasRequiredFields(allowed) &&
+        isStringWithLength(data.operationId, 1, 128) &&
+        (data.wardId == 'ADM' || isValidWardId(data.wardId)) &&
+        isStringWithLength(data.wardName, 1, 150) &&
+        isStringWithLength(data.userUid, 1, 128) &&
+        data.userRole in ['adm_master', 'ward'] &&
+        isNullableString(data.technicianId, 1, 128) &&
+        isStringWithLength(data.technicianName, 1, 120) &&
+        isNullableString(data.productId, 1, 128) &&
+        isStringWithLength(data.productName, 0, 180) &&
+        (data.previousQty == null || isNonNegativeBoundedNumber(data.previousQty, 10000000)) &&
+        (data.newQty == null || isNonNegativeBoundedNumber(data.newQty, 10000000)) &&
+        isStringWithLength(data.operationType, 1, 100) &&
+        isStringWithLength(data.justification, 0, 1000) &&
+        isStringWithLength(data.details, 0, 1500) &&
+        data.createdAt is timestamp &&
+        data.createdAt == request.time;
+    }
+
+    function isValidOperationLock(data) {
+      let allowed = ['wardId', 'createdByUid', 'createdAt'];
+      return hasOnlyAllowedFields(allowed) &&
+        hasRequiredFields(allowed) &&
+        isValidWardId(data.wardId) &&
+        isStringWithLength(data.createdByUid, 1, 128) &&
+        data.createdAt is timestamp &&
+        data.createdAt == request.time;
+    }
+
+    function isValidBackup(data) {
+      let allowed = ['type', 'sizeKb', 'recordsSummary', 'createdBy', 'createdAt'];
+      let summaryKeys = ['wards', 'catalogProducts', 'wardProducts', 'lots', 'movements'];
+      return hasOnlyAllowedFields(allowed) &&
+        hasRequiredFields(allowed) &&
+        data.type in ['automatico', 'manual'] &&
+        isNonNegativeBoundedNumber(data.sizeKb, 1000000) &&
+        isValidMap(data.recordsSummary, summaryKeys) &&
+        data.recordsSummary.keys().hasAll(summaryKeys) &&
+        data.recordsSummary.wards is int && data.recordsSummary.wards >= 0 && data.recordsSummary.wards <= 10000 &&
+        data.recordsSummary.catalogProducts is int && data.recordsSummary.catalogProducts >= 0 && data.recordsSummary.catalogProducts <= 1000000 &&
+        data.recordsSummary.wardProducts is int && data.recordsSummary.wardProducts >= 0 && data.recordsSummary.wardProducts <= 10000000 &&
+        data.recordsSummary.lots is int && data.recordsSummary.lots >= 0 && data.recordsSummary.lots <= 10000000 &&
+        data.recordsSummary.movements is int && data.recordsSummary.movements >= 0 && data.recordsSummary.movements <= 10000000 &&
+        isStringWithLength(data.createdBy, 1, 120) &&
+        data.createdAt is timestamp &&
+        data.createdAt == request.time;
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // Institutional user access profiles (strict owner or ADM MASTER only)
+    match /userProfiles/{uid} {
+      allow read: if isOwner(uid) || isAdmMaster();
+      allow create: if isAdmMaster() &&
+        isValidUserProfile(request.resource.data, uid) &&
+        request.resource.data.createdAt == request.time;
+      allow update: if isAdmMaster() &&
+        isValidUserProfile(request.resource.data, uid) &&
+        uidNotModified() &&
+        areImmutableFieldsUnchanged(['uid', 'createdAt']);
+      allow delete: if false;
+    }
+
+    // Global system settings ('settings/system')
+    match /settings/{settingId} {
+      allow read: if isActiveUser();
+      allow create, update: if settingId == 'system' &&
+        isAdmMaster() &&
+        isValidSystemSettings(request.resource.data);
+      allow delete: if false;
+    }
+
+    // Product categories (readable by active users, managed by ADM MASTER)
+    match /categories/{categoryId} {
+      allow read: if isActiveUser();
+      allow create: if isAdmMaster() &&
+        isValidCategory(request.resource.data) &&
+        request.resource.data.createdAt == request.time;
+      allow update: if isAdmMaster() &&
+        isValidCategory(request.resource.data) &&
+        areImmutableFieldsUnchanged(['createdAt']);
+      allow delete: if false;
+    }
+
+    // Central product catalog (readable by active users, managed by ADM MASTER)
+    match /catalogProducts/{productId} {
+      allow read: if isActiveUser();
+      allow create: if isAdmMaster() &&
+        isValidCatalogProduct(request.resource.data) &&
+        request.resource.data.createdAt == request.time;
+      allow update: if isAdmMaster() &&
+        isValidCatalogProduct(request.resource.data) &&
+        areImmutableFieldsUnchanged(['createdAt']);
+      allow delete: if false;
+    }
+
+    // Isolated hospital wards ('enf-01' .. 'enf-07')
+    match /wards/{wardId} {
+      allow read: if canReadWard(wardId);
+      allow create: if isAdmMaster() &&
+        isValidWard(request.resource.data, wardId) &&
+        request.resource.data.createdAt == request.time;
+      allow update: if canUpdateWardDoc(wardId) &&
+        areImmutableFieldsUnchanged(['id', 'authUid', 'authEmail', 'createdAt']) &&
+        isValidWard(request.resource.data, wardId);
+      allow delete: if false;
+
+      // Ward-specific product lists and balances
+      match /wardProducts/{productId} {
+        allow read: if canReadWard(wardId);
+        allow create: if isValidWardId(wardId) &&
+          exists(wardPath(wardId)) &&
+          isAdmMaster() &&
+          isValidWardProduct(request.resource.data, wardId, productId) &&
+          request.resource.data.createdAt == request.time;
+        allow update: if canUpdateWardProduct(wardId) &&
+          areImmutableFieldsUnchanged(['wardId', 'catalogProductId', 'createdAt']) &&
+          isValidWardProduct(request.resource.data, wardId, productId);
+        allow delete: if false;
+      }
+
+      // Ward-specific inventory lots and expiry control
+      match /inventoryLots/{lotId} {
+        allow read: if canReadWard(wardId);
+        allow create: if canOperateWardSubcollection(wardId) &&
+          isValidInventoryLot(request.resource.data, wardId) &&
+          request.resource.data.createdAt == request.time;
+        allow update: if canOperateWardSubcollection(wardId) &&
+          areImmutableFieldsUnchanged(['wardId', 'catalogProductId', 'lotNumber', 'expiryDate', 'createdAt']) &&
+          isValidInventoryLot(request.resource.data, wardId);
+        allow delete: if false;
+      }
+
+      // Ward shifts (open -> closed state transition)
+      match /shifts/{shiftId} {
+        allow read: if canReadWard(wardId);
+        allow create: if canCreateShift(wardId) &&
+          request.resource.data.status == 'open' &&
+          request.resource.data.openedAt == request.time &&
+          request.resource.data.closedAt == null &&
+          request.resource.data.closedByTechId == null &&
+          request.resource.data.closedByTechName == null &&
+          request.resource.data.handoverCheckedBy == '' &&
+          isValidShift(request.resource.data, wardId);
+        allow update: if canUpdateShift(wardId) &&
+          resource.data.status == 'open' &&
+          request.resource.data.status == 'closed' &&
+          request.resource.data.closedAt == request.time &&
+          request.resource.data.closedByTechId is string &&
+          request.resource.data.closedByTechName is string &&
+          request.resource.data.handoverCheckedBy.size() > 0 &&
+          areImmutableFieldsUnchanged([
+            'wardId', 'shiftType', 'openedAt', 'openedByTechId',
+            'openedByTechName', 'activeTechSessions'
+          ]) &&
+          isValidShift(request.resource.data, wardId);
+        allow delete: if false;
+      }
+
+      // Immutable stock movements (only auditable reversal flag update allowed)
+      match /movements/{movementId} {
+        allow read: if canReadWard(wardId);
+        allow create: if canCreateMovement(wardId) &&
+          request.resource.data.createdByUid == request.auth.uid &&
+          request.resource.data.createdAt == request.time &&
+          request.resource.data.isReversed == false &&
+          request.resource.data.reversedBy == null &&
+          request.resource.data.reversedAt == null &&
+          isValidMovement(request.resource.data, wardId);
+        allow update: if canOperateWardSubcollection(wardId) &&
+          resource.data.isReversed == false &&
+          resource.data.type != 'estorno' &&
+          request.resource.data.isReversed == true &&
+          request.resource.data.reversedBy is string &&
+          request.resource.data.reversedAt == request.time &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'isReversed', 'reversedBy', 'reversedAt'
+          ]) &&
+          isValidMovement(request.resource.data, wardId);
+        allow delete: if false;
+      }
+
+      // Physical inventory audits & divergence review
+      match /physicalAudits/{auditId} {
+        allow read: if canReadWard(wardId);
+        allow create: if canCreatePhysicalAudit(wardId) &&
+          request.resource.data.createdAt == request.time &&
+          request.resource.data.status == (request.resource.data.difference == 0 ? 'matched' : 'pending_review') &&
+          request.resource.data.reviewedBy == null &&
+          request.resource.data.reviewedAt == null &&
+          request.resource.data.reviewNotes == '' &&
+          isValidPhysicalAudit(request.resource.data, wardId);
+        allow update: if isValidWardId(wardId) &&
+          exists(wardPath(wardId)) &&
+          isAdmMaster() &&
+          resource.data.status == 'pending_review' &&
+          request.resource.data.status in ['approved_adjusted', 'rejected'] &&
+          request.resource.data.reviewedBy is string &&
+          request.resource.data.reviewedAt == request.time &&
+          request.resource.data.reviewNotes.size() > 0 &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'status', 'reviewedBy', 'reviewedAt', 'reviewNotes'
+          ]) &&
+          isValidPhysicalAudit(request.resource.data, wardId);
+        allow delete: if false;
+      }
+    }
+
+    // Nursing technicians (ward users may only read/update PIN lock state for technicians authorized for their ward)
+    match /technicians/{techId} {
+      allow read: if canReadTechnician();
+      allow create: if isAdmMaster() &&
+        isValidTechnician(request.resource.data) &&
+        request.resource.data.createdAt == request.time &&
+        request.resource.data.failedPinAttempts == 0 &&
+        request.resource.data.lockedUntil == null &&
+        request.resource.data.lastFailedAt == null;
+      allow update: if canUpdateTechnician() &&
+        areImmutableFieldsUnchanged(['createdAt']) &&
+        isValidTechnician(request.resource.data);
+      allow delete: if false;
+    }
+
+    // Ward replenishment requests (strict state machine & ward isolation)
+    match /replenishmentRequests/{requestId} {
+      allow read: if canReadWardResource();
+      allow create: if canCreateReplenishment(request.resource.data) &&
+        request.resource.data.createdAt == request.time &&
+        request.resource.data.status == 'pendente' &&
+        request.resource.data.approvedQty == null &&
+        request.resource.data.deliveredQty == null &&
+        request.resource.data.adminNotes == '' &&
+        request.resource.data.approvedByUid == null &&
+        request.resource.data.approvedAt == null &&
+        request.resource.data.deliveredLotNumber == '' &&
+        request.resource.data.deliveredExpiryDate == '' &&
+        request.resource.data.deliveredByName == '' &&
+        request.resource.data.deliveredAt == null &&
+        isValidReplenishmentRequest(request.resource.data);
+      allow update: if canUpdateReplenishment() &&
+        areImmutableFieldsUnchanged([
+          'wardId', 'wardName', 'catalogProductId', 'productName', 'internalCode',
+          'unit', 'requestedQty', 'reason', 'priority', 'requestedByTechId',
+          'requestedByName', 'attachmentPhotoDataUrl', 'createdAt'
+        ]) &&
+        isValidReplenishmentRequest(request.resource.data);
+      allow delete: if false;
+    }
+
+    // Real-time stock, expiry, divergence, and security alerts (ward isolated)
+    match /alerts/{alertId} {
+      allow read: if canReadWardResource();
+      allow create: if canWriteWardScopedDoc(request.resource.data.wardId) &&
+        request.resource.data.createdAt == request.time &&
+        isValidAlert(request.resource.data);
+      allow update: if canWriteWardScopedDoc(resource.data.wardId) &&
+        areImmutableFieldsUnchanged(['wardId', 'relatedEntityId', 'relatedProductId']) &&
+        isValidAlert(request.resource.data);
+      allow delete: if canWriteWardScopedDoc(resource.data.wardId);
+    }
+
+    // Immutable audit trail (create-only, ward isolated)
+    match /auditLogs/{logId} {
+      allow read: if canReadWardResource();
+      allow create: if canCreateAuditLog(request.resource.data) &&
+        isValidAuditLog(request.resource.data);
+      allow update, delete: if false;
+    }
+
+    // Transaction idempotency locks (readable including resource == null during tx, create-only)
+    match /operationLocks/{operationKey} {
+      allow read: if canReadOperationLock();
+      allow create: if canWriteWardScopedDoc(request.resource.data.wardId) &&
+        request.resource.data.createdByUid == request.auth.uid &&
+        isValidOperationLock(request.resource.data);
+      allow update, delete: if false;
+    }
+
+    // System backup snapshots metadata (ADM MASTER only, append-only)
+    match /backups/{backupId} {
+      allow read: if isAdmMaster();
+      allow create: if isAdmMaster() && isValidBackup(request.resource.data);
+      allow update, delete: if false;
+    }
+
+    // ============================================================================
+    // ADS CONTROL — Cloud Firestore Security Rules (Prototype)
+    // ============================================================================
+    // Complete Isolation Model:
+    //   - All ADS CONTROL collections are strictly prefixed with `adscontrol_`.
+    //   - Zero SIGE HOSPITALAR users (`enf-01..enf-07`, `admmaster@sigehospitalar.local`)
+    //     have profiles in `adscontrol_usuarios_acesso`, so they cannot read or write
+    //     any ADS CONTROL business collection.
+    //   - Zero ADS CONTROL users have profiles in SIGE `userProfiles`, so they cannot
+    //     read or write any SIGE HOSPITALAR collection.
+    //   - Sector-aware RBAC derived exclusively from `adscontrol_usuarios_acesso/{uid}`
+    //     (plus Master bootstrap emails `agtec@adscontrol.app` and `adscontrol@adscontrol.app`).
+    //   - Mandatory Validator Function Pattern on BOTH create and update.
+    //   - Append-only immutable audit logs (`adscontrol_hc_auditoria`,
+    //     `adscontrol_corp_auditoria`).
+    // ============================================================================
+
+    // ===============================================================
+    // ADS CONTROL — Assumed Data Model
+    // ===============================================================
+    //
+    // Collection: adscontrol_usuarios_acesso
+    // Document ID: {uid} (Firebase Auth UID)
+    // Fields:
+    //   - id: string (required, immutable, == uid, 1..128 chars)
+    //   - uid: string (required, immutable, == uid, 1..128 chars)
+    //   - nome: string (required, 1..120 chars)
+    //   - login: string (required, 1..150 chars)
+    //   - email: string (required, valid email, <= 150 chars)
+    //   - master: bool (required; only Master can set/change)
+    //   - ativo: bool (required; only Master can set/change)
+    //   - setores: list<string> (required, <= 6 items, subset of valid ADS setores)
+    //   - created_at: string (required, immutable, ISO 8601, 10..40 chars)
+    //   - updated_at: string (required, ISO 8601, 10..40 chars)
+    //
+    // Collection: adscontrol_config
+    // Document ID: auth_bootstrap
+    // Fields:
+    //   - master_configurado: bool (optional)
+    //   - cliente_master_configurado: bool (optional)
+    //   - updated_at: string (optional, ISO 8601, 10..40 chars)
+    //
+    // Collection: adscontrol_hc_auditoria (append-only, immutable)
+    // Document ID: {docId}
+    // Fields: id, setor, modulo, acao, protocolo, detalhe, usuario, created_at, updated_at
+    //
+    // Collection: adscontrol_corp_auditoria (append-only, immutable)
+    // Document ID: {docId}
+    // Fields: id, empresa_id, acao, entidade, detalhes, usuario_id, created_at, updated_at (optional)
+    //
+    // Collection: adscontrol_corp_empresas
+    // Document ID: {docId}
+    // Fields: id, nome, nome_fantasia (nullable), cnpj (nullable), ativa (bool), created_at, updated_at (optional)
+    //
+    // Collections: adscontrol_calendario_anotacoes, adscontrol_calendario_ciencia
+    //   - Active ADS CONTROL users can read/write calendar annotations and acknowledgements.
+    //
+    // Collections (Financeiro):
+    //   adscontrol_fin_lancamentos (create also allowed for homecare_adm PAD billing),
+    //   adscontrol_fin_baixas, adscontrol_fin_contas, adscontrol_fin_contas_bancarias,
+    //   adscontrol_fin_categorias, adscontrol_fin_contrapartes, adscontrol_fin_orcamentos,
+    //   adscontrol_fin_metas, adscontrol_fin_alcadas, adscontrol_fin_compras,
+    //   adscontrol_fin_compra_cotacoes, adscontrol_fin_precificacao, adscontrol_fin_precos,
+    //   adscontrol_fin_propostas, adscontrol_fin_fiscal, adscontrol_fin_notas_fiscais,
+    //   adscontrol_fin_documentos_ia, adscontrol_fin_centros_custo, adscontrol_fin_setores,
+    //   adscontrol_fin_projetos, adscontrol_fin_contratos,
+    //   adscontrol_configuracao_institucional, adscontrol_corp_demandas
+    //
+    // Collections (Home Care & Farmácia):
+    //   adscontrol_hc_pacientes, adscontrol_hc_pads, adscontrol_hc_rds,
+    //   adscontrol_hc_estoque, adscontrol_hc_mov_estoque, adscontrol_hc_retiradas,
+    //   adscontrol_hc_controlados, adscontrol_hc_equipamentos, adscontrol_hc_chamados,
+    //   adscontrol_hc_documentos, adscontrol_hc_patrimonio_adm, adscontrol_hc_estoque_adm,
+    //   adscontrol_hc_qualidade, adscontrol_hc_config, adscontrol_hc_inventario_domiciliar
+    //
+    // Collections (Direção Geral):
+    //   adscontrol_dir_tarefas, adscontrol_dir_aprovacoes
+    //
+    // Collections (Cursos):
+    //   adscontrol_cur_cursos, adscontrol_cur_turmas, adscontrol_cur_pessoas,
+    //   adscontrol_cur_frequencias
+    // ===============================================================
+
+    // ===============================================================
+    // ADS CONTROL — Helper Functions & Sector RBAC
+    // ===============================================================
+
+    function validAdsSetores() {
+      return [
+        'financeiro',
+        'homecare_adm',
+        'homecare_farmacia',
+        'homecare_gestao',
+        'direcao',
+        'cursos',
+        'vfas_control'
+      ];
+    }
+
+    function adsUserProfilePath() {
+      return /databases/$(database)/documents/adscontrol_usuarios_acesso/$(request.auth.uid);
+    }
+
+    function isAdsBootstrapMaster() {
+      return isAuthenticated() &&
+        request.auth.token.email in ['agtec@adscontrol.app', 'adscontrol@adscontrol.app'];
+    }
+
+    function isAdsProfileActive(profile) {
+      return profile.ativo == true;
+    }
+
+    function isAdsProfileMaster(profile) {
+      return profile.ativo == true && profile.master == true;
+    }
+
+    function isAdsProfileWithSetor(profile, setor) {
+      return profile.ativo == true &&
+        (profile.master == true ||
+         (profile.setores is list && setor in profile.setores));
+    }
+
+    function isAdsProfileWithAnySetor(profile, setoresPermitidos) {
+      return profile.ativo == true &&
+        (profile.master == true ||
+         (profile.setores is list && profile.setores.hasAny(setoresPermitidos)));
+    }
+
+    function isAdsMaster() {
+      return isAuthenticated() && (
+        isAdsBootstrapMaster() ||
+        (exists(adsUserProfilePath()) &&
+         isAdsProfileMaster(get(adsUserProfilePath()).data))
+      );
+    }
+
+    function isAdsActiveUser() {
+      return isAuthenticated() && (
+        isAdsBootstrapMaster() ||
+        (exists(adsUserProfilePath()) &&
+         isAdsProfileActive(get(adsUserProfilePath()).data))
+      );
+    }
+
+    function hasAdsSetor(setor) {
+      return isAuthenticated() && (
+        isAdsBootstrapMaster() ||
+        (exists(adsUserProfilePath()) &&
+         isAdsProfileWithSetor(get(adsUserProfilePath()).data, setor))
+      );
+    }
+
+    function hasAdsAnySetor(setoresPermitidos) {
+      return isAuthenticated() && (
+        isAdsBootstrapMaster() ||
+        (exists(adsUserProfilePath()) &&
+         isAdsProfileWithAnySetor(get(adsUserProfilePath()).data, setoresPermitidos))
+      );
+    }
+
+    function isAdsIsoString(val) {
+      return val is string && val.size() >= 10 && val.size() <= 40;
+    }
+
+    function isAdsOptionalString(data, field, maxLen) {
+      return !(field in data) ||
+        data[field] == null ||
+        (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isAdsOptionalUrl(data, field) {
+      return !(field in data) ||
+        data[field] == null ||
+        data[field] == '' ||
+        (data[field] is string &&
+         data[field].size() <= 2000 &&
+         (data[field].matches('^https://.*') || data[field].matches('^http://.*')));
+    }
+
+    function isAdsImmutableMetadataPreserved() {
+      return (!('id' in resource.data) || request.resource.data.id == resource.data.id) &&
+        (!('created_at' in resource.data) ||
+         !('created_at' in request.resource.data) ||
+         request.resource.data.created_at == resource.data.created_at);
+    }
+
+    // ===============================================================
+    // ADS CONTROL — Domain Validators (Used on BOTH create and update)
+    // ===============================================================
+
+    function isValidAdsUsuarioAcesso(data, uid) {
+      let required = [
+        'id', 'uid', 'nome', 'login', 'email',
+        'master', 'ativo', 'setores', 'created_at', 'updated_at'
+      ];
+      let allowed = [
+        'id', 'uid', 'nome', 'login', 'email',
+        'master', 'ativo', 'setores', 'sessao_revogada_em', 'created_at', 'updated_at'
+      ];
+      return hasOnlyAllowedFields(allowed) &&
+        hasRequiredFields(required) &&
+        data.id is string && data.id == uid && data.id.size() >= 1 && data.id.size() <= 128 &&
+        data.uid is string && data.uid == uid && data.uid.size() >= 1 && data.uid.size() <= 128 &&
+        isStringWithLength(data.nome, 1, 120) &&
+        isStringWithLength(data.login, 1, 150) &&
+        isValidEmail(data.email) &&
+        data.master is bool &&
+        data.ativo is bool &&
+        isValidList(data.setores, 7) &&
+        data.setores.hasOnly(validAdsSetores()) &&
+        (!('sessao_revogada_em' in data) ||
+         data.sessao_revogada_em == null ||
+         isAdsIsoString(data.sessao_revogada_em)) &&
+        isAdsIsoString(data.created_at) &&
+        isAdsIsoString(data.updated_at);
+    }
+
+    function isValidAdsConfig(data, docId) {
+      return docId == 'auth_bootstrap' &&
+        hasOnlyAllowedFields(['master_configurado', 'cliente_master_configurado', 'updated_at']) &&
+        data.keys().hasAny(['master_configurado', 'cliente_master_configurado']) &&
+        (!('master_configurado' in data) || data.master_configurado is bool) &&
+        (!('cliente_master_configurado' in data) || data.cliente_master_configurado is bool) &&
+        (!('updated_at' in data) || isAdsIsoString(data.updated_at));
+    }
+
+    function isValidAdsHcAuditoria(data, docId) {
+      let allowed = [
+        'id', 'setor', 'modulo', 'acao', 'protocolo',
+        'detalhe', 'usuario', 'created_at', 'updated_at'
+      ];
+      return hasOnlyAllowedFields(allowed) &&
+        hasRequiredFields(allowed) &&
+        data.id is string && data.id == docId && data.id.size() >= 1 && data.id.size() <= 128 &&
+        isStringWithLength(data.setor, 1, 80) &&
+        isStringWithLength(data.modulo, 1, 120) &&
+        isStringWithLength(data.acao, 1, 120) &&
+        isStringWithLength(data.protocolo, 0, 120) &&
+        isStringWithLength(data.detalhe, 1, 2000) &&
+        isStringWithLength(data.usuario, 1, 150) &&
+        isAdsIsoString(data.created_at) &&
+        isAdsIsoString(data.updated_at);
+    }
+
+    function isValidAdsCorpAuditoria(data, docId) {
+      let required = ['id', 'acao', 'entidade', 'created_at'];
+      let allowed = [
+        'id', 'empresa_id', 'acao', 'entidade',
+        'detalhes', 'usuario_id', 'created_at', 'updated_at'
+      ];
+      return hasOnlyAllowedFields(allowed) &&
+        hasRequiredFields(required) &&
+        data.id is string && data.id == docId && data.id.size() >= 1 && data.id.size() <= 128 &&
+        (!('empresa_id' in data) || isNullableString(data.empresa_id, 1, 128)) &&
+        isStringWithLength(data.acao, 1, 120) &&
+        isStringWithLength(data.entidade, 1, 120) &&
+        (!('detalhes' in data) ||
+         data.detalhes == null ||
+         isStringWithLength(data.detalhes, 0, 4000) ||
+         (data.detalhes is map && data.detalhes.keys().size() <= 50)) &&
+        (!('usuario_id' in data) || isNullableString(data.usuario_id, 1, 128)) &&
+        isAdsIsoString(data.created_at) &&
+        (!('updated_at' in data) || isAdsIsoString(data.updated_at));
+    }
+
+    function isValidAdsEmpresa(data, docId) {
+      return data is map &&
+        data.keys().size() <= 30 &&
+        hasRequiredFields(['id', 'nome']) &&
+        data.id is string && data.id == docId && data.id.size() >= 1 && data.id.size() <= 128 &&
+        isStringWithLength(data.nome, 1, 200) &&
+        (!('nome_fantasia' in data) || isNullableString(data.nome_fantasia, 0, 200)) &&
+        (!('cnpj' in data) || isNullableString(data.cnpj, 0, 30)) &&
+        (!('ativa' in data) || data.ativa is bool) &&
+        (!('created_at' in data) || isAdsIsoString(data.created_at)) &&
+        (!('updated_at' in data) || isAdsIsoString(data.updated_at));
+    }
+
+    function isValidAdsCalendarioAnotacao(data, docId) {
+      let allowed = [
+        'id', 'empresa_id', 'data', 'texto', 'cor',
+        'criada_em', 'created_at', 'updated_at'
+      ];
+      return hasOnlyAllowedFields(allowed) &&
+        hasRequiredFields(['id', 'empresa_id', 'data', 'texto']) &&
+        data.id is string && data.id == docId && data.id.size() >= 1 && data.id.size() <= 128 &&
+        isStringWithLength(data.empresa_id, 1, 128) &&
+        isStringWithLength(data.data, 8, 20) &&
+        isStringWithLength(data.texto, 1, 2000) &&
+        (!('cor' in data) || isStringWithLength(data.cor, 0, 40)) &&
+        (!('criada_em' in data) || isAdsIsoString(data.criada_em)) &&
+        (!('created_at' in data) || isAdsIsoString(data.created_at)) &&
+        (!('updated_at' in data) || isAdsIsoString(data.updated_at));
+    }
+
+    function isValidAdsCalendarioCiencia(data) {
+      let allowed = ['id', 'empresa_id', 'item_id', 'registrado_em', 'created_at', 'updated_at'];
+      return hasOnlyAllowedFields(allowed) &&
+        hasRequiredFields(['empresa_id', 'item_id', 'registrado_em']) &&
+        (!('id' in data) || isStringWithLength(data.id, 1, 180)) &&
+        isStringWithLength(data.empresa_id, 1, 128) &&
+        isStringWithLength(data.item_id, 1, 180) &&
+        isAdsIsoString(data.registrado_em) &&
+        (!('created_at' in data) || isAdsIsoString(data.created_at)) &&
+        (!('updated_at' in data) || isAdsIsoString(data.updated_at));
+    }
+
+    function isValidAdsDirTarefa(data, docId) {
+      let allowed = [
+        'id', 'titulo', 'setor', 'responsavel', 'prazo',
+        'prioridade', 'status', 'observacoes', 'created_at', 'updated_at'
+      ];
+      return hasOnlyAllowedFields(allowed) &&
+        hasRequiredFields(allowed) &&
+        data.id is string && data.id == docId && data.id.size() >= 1 && data.id.size() <= 128 &&
+        isStringWithLength(data.titulo, 1, 240) &&
+        isStringWithLength(data.setor, 0, 100) &&
+        isStringWithLength(data.responsavel, 0, 120) &&
+        isStringWithLength(data.prazo, 0, 40) &&
+        data.prioridade in ['alta', 'media', 'normal'] &&
+        data.status in ['pendente', 'em_andamento', 'concluida'] &&
+        isStringWithLength(data.observacoes, 0, 3000) &&
+        isAdsIsoString(data.created_at) &&
+        isAdsIsoString(data.updated_at);
+    }
+
+    function isValidAdsDirAprovacao(data, docId) {
+      let allowed = [
+        'id', 'titulo', 'origem', 'solicitante', 'valor',
+        'status', 'motivo', 'created_at', 'updated_at'
+      ];
+      return hasOnlyAllowedFields(allowed) &&
+        hasRequiredFields(allowed) &&
+        data.id is string && data.id == docId && data.id.size() >= 1 && data.id.size() <= 128 &&
+        isStringWithLength(data.titulo, 1, 240) &&
+        isStringWithLength(data.origem, 0, 120) &&
+        isStringWithLength(data.solicitante, 0, 120) &&
+        isNonNegativeBoundedNumber(data.valor, 1000000000) &&
+        data.status in ['pendente', 'aprovada', 'reprovada'] &&
+        isStringWithLength(data.motivo, 0, 3000) &&
+        isAdsIsoString(data.created_at) &&
+        isAdsIsoString(data.updated_at);
+    }
+
+    function isValidAdsCurCurso(data, docId) {
+      let required = [
+        'id', 'nome', 'categoria', 'carga_horaria', 'modalidade',
+        'valor', 'ativo', 'descricao', 'created_at', 'updated_at'
+      ];
+      let allowed = [
+        'id', 'nome', 'categoria', 'carga_horaria', 'modalidade',
+        'valor', 'ativo', 'descricao', 'capa_url', 'capa_path',
+        'publico_alvo', 'prerequisitos', 'certificacao', 'parcelamento',
+        'observacoes', 'created_at', 'updated_at'
+      ];
+      return hasOnlyAllowedFields(allowed) &&
+        hasRequiredFields(required) &&
+        data.id is string && data.id == docId && data.id.size() >= 1 && data.id.size() <= 128 &&
+        isStringWithLength(data.nome, 1, 200) &&
+        isStringWithLength(data.categoria, 0, 120) &&
+        isNonNegativeBoundedNumber(data.carga_horaria, 10000) &&
+        data.modalidade in ['presencial', 'online', 'hibrido'] &&
+        isNonNegativeBoundedNumber(data.valor, 10000000) &&
+        data.ativo is bool &&
+        isStringWithLength(data.descricao, 0, 4000) &&
+        isAdsOptionalUrl(data, 'capa_url') &&
+        isAdsOptionalString(data, 'capa_path', 500) &&
+        isAdsOptionalString(data, 'publico_alvo', 300) &&
+        isAdsOptionalString(data, 'prerequisitos', 500) &&
+        isAdsOptionalString(data, 'certificacao', 300) &&
+        isAdsOptionalString(data, 'parcelamento', 120) &&
+        isAdsOptionalString(data, 'observacoes', 2000) &&
+        isAdsIsoString(data.created_at) &&
+        isAdsIsoString(data.updated_at);
+    }
+
+    function isValidAdsCurTurma(data, docId) {
+      return isValidAdsRecord(data, docId) &&
+        hasRequiredFields(['id', 'codigo', 'curso_nome', 'status', 'created_at', 'updated_at']) &&
+        isStringWithLength(data.codigo, 0, 80) &&
+        isAdsOptionalString(data, 'nome', 200) &&
+        (!('tipo_curso' in data) || data.tipo_curso == null ||
+         data.tipo_curso in ['socorrista_aph', 'bombeiro_civil', 'reciclagem_aph']) &&
+        isStringWithLength(data.curso_nome, 1, 200) &&
+        (!('instrutor' in data) || isStringWithLength(data.instrutor, 0, 150)) &&
+        (!('local' in data) || isStringWithLength(data.local, 0, 200)) &&
+        (!('horario' in data) || isStringWithLength(data.horario, 0, 120)) &&
+        (!('observacoes' in data) || isStringWithLength(data.observacoes, 0, 2000)) &&
+        (!('vagas' in data) || isNonNegativeBoundedNumber(data.vagas, 100000)) &&
+        (!('inscritos' in data) || isNonNegativeBoundedNumber(data.inscritos, 100000)) &&
+        data.status in ['aberta', 'em_andamento', 'concluida', 'cancelada'] &&
+        (!('cronograma' in data) || data.cronograma == null || (data.cronograma is list && data.cronograma.size() <= 150));
+    }
+
+    function isValidAdsCurPessoa(data, docId) {
+      return isValidAdsRecord(data, docId) &&
+        hasRequiredFields(['id', 'nome', 'papel', 'ativo', 'created_at', 'updated_at']) &&
+        isStringWithLength(data.nome, 1, 150) &&
+        data.papel in ['aluno', 'instrutor'] &&
+        data.ativo is bool &&
+        (!('cpf' in data) || isStringWithLength(data.cpf, 0, 30)) &&
+        (!('telefone' in data) || isStringWithLength(data.telefone, 0, 40)) &&
+        (!('email' in data) || isStringWithLength(data.email, 0, 150)) &&
+        (!('turma_nome' in data) || isStringWithLength(data.turma_nome, 0, 200)) &&
+        (!('parcelas' in data) || data.parcelas == null || (data.parcelas is list && data.parcelas.size() <= 20));
+    }
+
+    function isValidAdsCurFrequencia(data, docId) {
+      let allowed = [
+        'id', 'turma_id', 'turma_nome', 'data', 'tema',
+        'registros', 'created_at', 'updated_at'
+      ];
+      return hasOnlyAllowedFields(allowed) &&
+        hasRequiredFields(allowed) &&
+        data.id is string && data.id == docId && data.id.size() >= 1 && data.id.size() <= 128 &&
+        isStringWithLength(data.turma_id, 1, 128) &&
+        isStringWithLength(data.turma_nome, 0, 200) &&
+        isStringWithLength(data.data, 8, 20) &&
+        isStringWithLength(data.tema, 0, 200) &&
+        data.registros is map && data.registros.keys().size() <= 300 &&
+        isAdsIsoString(data.created_at) &&
+        isAdsIsoString(data.updated_at);
+    }
+
+    function isValidAdsHcControlado(data, docId) {
+      let allowed = [
+        'id', 'medicamento', 'lote', 'validade', 'quantidade',
+        'tipo', 'status', 'paciente_nome', 'observacoes',
+        'created_at', 'updated_at'
+      ];
+      return hasOnlyAllowedFields(allowed) &&
+        hasRequiredFields(allowed) &&
+        data.id is string && data.id == docId && data.id.size() >= 1 && data.id.size() <= 128 &&
+        isStringWithLength(data.medicamento, 1, 200) &&
+        isStringWithLength(data.lote, 0, 80) &&
+        isStringWithLength(data.validade, 0, 40) &&
+        isNonNegativeBoundedNumber(data.quantidade, 10000000) &&
+        data.tipo in ['controlado', 'recall'] &&
+        data.status in ['ativo', 'quarentena', 'recolhido'] &&
+        isStringWithLength(data.paciente_nome, 0, 150) &&
+        isStringWithLength(data.observacoes, 0, 3000) &&
+        isAdsIsoString(data.created_at) &&
+        isAdsIsoString(data.updated_at);
+    }
+
+    // Structural validator for ADS CONTROL ERP/Home Care collections
+    function isValidAdsRecord(data, docId) {
+      return data is map &&
+        data.keys().size() <= 80 &&
+        (!('id' in data) ||
+         (data.id is string && data.id == docId && data.id.size() >= 1 && data.id.size() <= 128)) &&
+        (!('created_at' in data) || isAdsIsoString(data.created_at)) &&
+        (!('updated_at' in data) || isAdsIsoString(data.updated_at));
+    }
+
+    // ===============================================================
+    // ADS CONTROL — Collection Rules
+    // ===============================================================
+
+    // User access profiles (owner can read own profile; Master/Direção/HC Gestão can read all;
+    // only Master can create/delete or change roles/setores/ativo; owner may only update email/login/updated_at)
+    match /adscontrol_usuarios_acesso/{uid} {
+      allow read: if isOwner(uid) ||
+        isAdsMaster() ||
+        hasAdsAnySetor(['direcao', 'homecare_gestao']);
+      allow create: if isAdsMaster() &&
+        isValidAdsUsuarioAcesso(request.resource.data, uid);
+      allow update: if isValidAdsUsuarioAcesso(request.resource.data, uid) &&
+        areImmutableFieldsUnchanged(['id', 'uid', 'created_at']) &&
+        (
+          isAdsMaster() ||
+          (isOwner(uid) &&
+           isAdsActiveUser() &&
+           request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+             'email', 'login', 'sessao_revogada_em', 'updated_at'
+           ]))
+        );
+      allow delete: if isAdsMaster() && request.auth.uid != uid;
+    }
+
+    // Bootstrap configuration ('auth_bootstrap' get allowed unauthenticated for login screen flag;
+    // list restricted to active ADS CONTROL users; create/update restricted to ADS CONTROL Master)
+    match /adscontrol_config/{docId} {
+      allow get: if docId == 'auth_bootstrap' || isAdsActiveUser();
+      allow list: if isAdsActiveUser();
+      allow create, update: if isAdsMaster() && isValidAdsConfig(request.resource.data, docId);
+      allow delete: if false;
+    }
+
+    // Append-only audit logs (Home Care & Corporate)
+    match /adscontrol_hc_auditoria/{docId} {
+      allow read: if isAdsActiveUser();
+      allow create: if isAdsActiveUser() && isValidAdsHcAuditoria(request.resource.data, docId);
+      allow update, delete: if false;
+    }
+
+    match /adscontrol_corp_auditoria/{docId} {
+      allow read: if isAdsActiveUser();
+      allow create: if isAdsActiveUser() && isValidAdsCorpAuditoria(request.resource.data, docId);
+      allow update, delete: if false;
+    }
+
+    // Corporate companies (readable by any active ADS CONTROL user; writable by Master, Direção, or Financeiro)
+    match /adscontrol_corp_empresas/{docId} {
+      allow read: if isAdsActiveUser();
+      allow create: if hasAdsAnySetor(['direcao', 'financeiro']) &&
+        isValidAdsEmpresa(request.resource.data, docId);
+      allow update: if hasAdsAnySetor(['direcao', 'financeiro']) &&
+        isValidAdsEmpresa(request.resource.data, docId) &&
+        isAdsImmutableMetadataPreserved();
+      allow delete: if hasAdsAnySetor(['direcao', 'financeiro']);
+    }
+
+    // Shared sector calendars (readable & writable by any active ADS CONTROL user)
+    match /adscontrol_calendario_anotacoes/{docId} {
+      allow read: if isAdsActiveUser();
+      allow create: if isAdsActiveUser() &&
+        isValidAdsCalendarioAnotacao(request.resource.data, docId);
+      allow update: if isAdsActiveUser() &&
+        isValidAdsCalendarioAnotacao(request.resource.data, docId) &&
+        isAdsImmutableMetadataPreserved();
+      allow delete: if isAdsActiveUser();
+    }
+
+    match /adscontrol_calendario_ciencia/{docId} {
+      allow read: if isAdsActiveUser();
+      allow create: if isAdsActiveUser() &&
+        isValidAdsCalendarioCiencia(request.resource.data);
+      allow update: if isAdsActiveUser() &&
+        isValidAdsCalendarioCiencia(request.resource.data);
+      allow delete: if isAdsActiveUser();
+    }
+
+    // ---------------------------------------------------------------
+    // Financeiro Collections
+    // ---------------------------------------------------------------
+
+    // Lançamentos: Financeiro (or Master) full CRUD; Home Care ADM may also create PAD billing entries
+    match /adscontrol_fin_lancamentos/{docId} {
+      allow read: if hasAdsSetor('financeiro');
+      allow create: if hasAdsAnySetor(['financeiro', 'homecare_adm']) &&
+        isValidAdsRecord(request.resource.data, docId);
+      allow update: if hasAdsSetor('financeiro') &&
+        isValidAdsRecord(request.resource.data, docId) &&
+        isAdsImmutableMetadataPreserved();
+      allow delete: if hasAdsSetor('financeiro');
+    }
+
+    match /adscontrol_fin_baixas/{docId} {
+      allow read: if hasAdsSetor('financeiro');
+      allow create: if hasAdsSetor('financeiro') && isValidAdsRecord(request.resource.data, docId);
+      allow update: if hasAdsSetor('financeiro') && isValidAdsRecord(request.resource.data, docId) && isAdsImmutableMetadataPreserved();
+      allow delete: if hasAdsSetor('financeiro');
+    }
+
+    match /adscontrol_fin_contas/{docId} {
+      allow read: if hasAdsSetor('financeiro');
+      allow create: if hasAdsSetor('financeiro') && isValidAdsRecord(request.resource.data, docId);
+      allow update: if hasAdsSetor('financeiro') && isValidAdsRecord(request.resource.data, docId) && isAdsImmutableMetadataPreserved();
+      allow delete: if hasAdsSetor('financeiro');
+    }
+
+    match /adscontrol_fin_contas_bancarias/{docId} {
+      allow read: if hasAdsSetor('financeiro');
+      allow create: if hasAdsSetor('financeiro') && isValidAdsRecord(request.resource.data, docId);
+      allow update: if hasAdsSetor('financeiro') && isValidAdsRecord(request.resource.data, docId) && isAdsImmutableMetadataPreserved();
+      allow delete: if hasAdsSetor('financeiro');
+    }
+
+    match /adscontrol_fin_categorias/{docId} {
+      allow read: if hasAdsSetor('financeiro');
+      allow create: if hasAdsSetor('financeiro') && isValidAdsRecord(request.resource.data, docId);
+      allow update: if hasAdsSetor('financeiro') && isValidAdsRecord(request.resource.data, docId) && isAdsImmutableMetadataPreserved();
+      allow delete: if hasAdsSetor('financeiro');
+    }
+
+    match /adscontrol_fin_contrapartes/{docId} {
+      allow read: if hasAdsSetor('financeiro');
+      allow create: if hasAdsSetor('financeiro') && isValidAdsRecord(request.resource.data, docId);
+      allow update: if hasAdsSetor('financeiro') && isValidAdsRecord(request.resource.data, docId) && isAdsImmutableMetadataPreserved();
+      allow delete: if hasAdsSetor('financeiro');
+    }
+
+    match /adscontrol_fin_orcamentos/{docId} {
+      allow read: if hasAdsSetor('financeiro');
+      allow create: if hasAdsSetor('financeiro') && isValidAdsRecord(request.resource.data, docId);
+      allow update: if hasAdsSetor('financeiro') && isValidAdsRecord(request.resource.data, docId) && isAdsImmutableMetadataPreserved();
+      allow delete: if hasAdsSetor('financeiro');
+    }
+
+    match /adscontrol_fin_metas/{docId} {
+      allow read: if hasAdsSetor('financeiro');
+      allow create: if hasAdsSetor('financeiro') && isValidAdsRecord(request.resource.data, docId);
+      allow update: if hasAdsSetor('financeiro') && isValidAdsRecord(request.resource.data, docId) && isAdsImmutableMetadataPreserved();
+      allow delete: if hasAdsSetor('financeiro');
+    }
+
+    match /adscontrol_fin_alcadas/{docId} {
+      allow read: if hasAdsSetor('financeiro');
+      allow create: if hasAdsSetor('financeiro') && isValidAdsRecord(request.resource.data, docId);
+      allow update: if hasAdsSetor('financeiro') && isValidAdsRecord(request.resource.data, docId) && isAdsImmutableMetadataPreserved();
+      allow delete: if hasAdsSetor('financeiro');
+    }
+
+    match /adscontrol_fin_compras/{docId} {
+      allow read: if hasAdsSetor('financeiro');
+      allow create: if hasAdsSetor('financeiro') && isValidAdsRecord(request.resource.data, docId);
+      allow update: if hasAdsSetor('financeiro') && isValidAdsRecord(request.resource.data, docId) && isAdsImmutableMetadataPreserved();
+      allow delete: if hasAdsSetor('financeiro');
+    }
+
+    match /adscontrol_fin_compra_cotacoes/{docId} {
+      allow read: if hasAdsSetor('financeiro');
+      allow create: if hasAdsSetor('financeiro') && isValidAdsRecord(request.resource.data, docId);
+      allow update: if hasAdsSetor('financeiro') && isValidAdsRecord(request.resource.data, docId) && isAdsImmutableMetadataPreserved();
+      allow delete: if hasAdsSetor('financeiro');
+    }
+
+    match /adscontrol_fin_precificacao/{docId} {
+      allow read: if hasAdsSetor('financeiro');
+      allow create: if hasAdsSetor('financeiro') && isValidAdsRecord(request.resource.data, docId);
+      allow update: if hasAdsSetor('financeiro') && isValidAdsRecord(request.resource.data, docId) && isAdsImmutableMetadataPreserved();
+      allow delete: if hasAdsSetor('financeiro');
+    }
+
+    match /adscontrol_fin_precos/{docId} {
+      allow read: if hasAdsSetor('financeiro');
+      allow create: if hasAdsSetor('financeiro') && isValidAdsRecord(request.resource.data, docId);
+      allow update: if hasAdsSetor('financeiro') && isValidAdsRecord(request.resource.data, docId) && isAdsImmutableMetadataPreserved();
+      allow delete: if hasAdsSetor('financeiro');
+    }
+
+    match /adscontrol_fin_propostas/{docId} {
+      allow read: if hasAdsSetor('financeiro');
+      allow create: if hasAdsSetor('financeiro') && isValidAdsRecord(request.resource.data, docId);
+      allow update: if hasAdsSetor('financeiro') && isValidAdsRecord(request.resource.data, docId) && isAdsImmutableMetadataPreserved();
+      allow delete: if hasAdsSetor('financeiro');
+    }
+
+    match /adscontrol_fin_fiscal/{docId} {
+      allow read: if hasAdsSetor('financeiro');
+      allow create: if hasAdsSetor('financeiro') && isValidAdsRecord(request.resource.data, docId);
+      allow update: if hasAdsSetor('financeiro') && isValidAdsRecord(request.resource.data, docId) && isAdsImmutableMetadataPreserved();
+      allow delete: if hasAdsSetor('financeiro');
+    }
+
+    match /adscontrol_fin_notas_fiscais/{docId} {
+      allow read: if hasAdsSetor('financeiro');
+      allow create: if hasAdsSetor('financeiro') && isValidAdsRecord(request.resource.data, docId);
+      allow update: if hasAdsSetor('financeiro') && isValidAdsRecord(request.resource.data, docId) && isAdsImmutableMetadataPreserved();
+      allow delete: if hasAdsSetor('financeiro');
+    }
+
+    match /adscontrol_fin_documentos_ia/{docId} {
+      allow read: if hasAdsSetor('financeiro');
+      allow create: if hasAdsSetor('financeiro') && isValidAdsRecord(request.resource.data, docId);
+      allow update: if hasAdsSetor('financeiro') && isValidAdsRecord(request.resource.data, docId) && isAdsImmutableMetadataPreserved();
+      allow delete: if hasAdsSetor('financeiro');
+    }
+
+    match /adscontrol_fin_centros_custo/{docId} {
+      allow read: if hasAdsSetor('financeiro');
+      allow create: if hasAdsSetor('financeiro') && isValidAdsRecord(request.resource.data, docId);
+      allow update: if hasAdsSetor('financeiro') && isValidAdsRecord(request.resource.data, docId) && isAdsImmutableMetadataPreserved();
+      allow delete: if hasAdsSetor('financeiro');
+    }
+
+    match /adscontrol_fin_setores/{docId} {
+      allow read: if hasAdsSetor('financeiro');
+      allow create: if hasAdsSetor('financeiro') && isValidAdsRecord(request.resource.data, docId);
+      allow update: if hasAdsSetor('financeiro') && isValidAdsRecord(request.resource.data, docId) && isAdsImmutableMetadataPreserved();
+      allow delete: if hasAdsSetor('financeiro');
+    }
+
+    match /adscontrol_fin_projetos/{docId} {
+      allow read: if hasAdsSetor('financeiro');
+      allow create: if hasAdsSetor('financeiro') && isValidAdsRecord(request.resource.data, docId);
+      allow update: if hasAdsSetor('financeiro') && isValidAdsRecord(request.resource.data, docId) && isAdsImmutableMetadataPreserved();
+      allow delete: if hasAdsSetor('financeiro');
+    }
+
+    match /adscontrol_fin_contratos/{docId} {
+      allow read: if hasAdsSetor('financeiro');
+      allow create: if hasAdsSetor('financeiro') && isValidAdsRecord(request.resource.data, docId);
+      allow update: if hasAdsSetor('financeiro') && isValidAdsRecord(request.resource.data, docId) && isAdsImmutableMetadataPreserved();
+      allow delete: if hasAdsSetor('financeiro');
+    }
+
+    match /adscontrol_configuracao_institucional/{docId} {
+      allow read: if hasAdsSetor('financeiro');
+      allow create: if hasAdsSetor('financeiro') && isValidAdsRecord(request.resource.data, docId);
+      allow update: if hasAdsSetor('financeiro') && isValidAdsRecord(request.resource.data, docId) && isAdsImmutableMetadataPreserved();
+      allow delete: if hasAdsSetor('financeiro');
+    }
+
+    match /adscontrol_corp_demandas/{docId} {
+      allow read: if hasAdsAnySetor(['financeiro', 'direcao']);
+      allow create: if hasAdsAnySetor(['financeiro', 'direcao']) && isValidAdsRecord(request.resource.data, docId);
+      allow update: if hasAdsAnySetor(['financeiro', 'direcao']) && isValidAdsRecord(request.resource.data, docId) && isAdsImmutableMetadataPreserved();
+      allow delete: if hasAdsAnySetor(['financeiro', 'direcao']);
+    }
+
+    // ---------------------------------------------------------------
+    // Home Care & Farmácia Collections
+    // ---------------------------------------------------------------
+
+    match /adscontrol_hc_pacientes/{docId} {
+      allow read: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']);
+      allow create: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']) && isValidAdsRecord(request.resource.data, docId);
+      allow update: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']) && isValidAdsRecord(request.resource.data, docId) && isAdsImmutableMetadataPreserved();
+      allow delete: if isAdsMaster();
+    }
+
+    match /adscontrol_hc_pads/{docId} {
+      allow read: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']);
+      allow create: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']) && isValidAdsRecord(request.resource.data, docId);
+      allow update: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']) && isValidAdsRecord(request.resource.data, docId) && isAdsImmutableMetadataPreserved();
+      allow delete: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']);
+    }
+
+    match /adscontrol_hc_rds/{docId} {
+      allow read: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']);
+      allow create: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']) && isValidAdsRecord(request.resource.data, docId);
+      allow update: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']) && isValidAdsRecord(request.resource.data, docId) && isAdsImmutableMetadataPreserved();
+      allow delete: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']);
+    }
+
+    match /adscontrol_hc_estoque/{docId} {
+      allow read: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']);
+      allow create: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']) && isValidAdsRecord(request.resource.data, docId);
+      allow update: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']) && isValidAdsRecord(request.resource.data, docId) && isAdsImmutableMetadataPreserved();
+      allow delete: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']);
+    }
+
+    match /adscontrol_hc_mov_estoque/{docId} {
+      allow read: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']);
+      allow create: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']) && isValidAdsRecord(request.resource.data, docId);
+      allow update: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']) && isValidAdsRecord(request.resource.data, docId) && isAdsImmutableMetadataPreserved();
+      allow delete: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']);
+    }
+
+    match /adscontrol_hc_retiradas/{docId} {
+      allow read: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']);
+      allow create: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']) && isValidAdsRecord(request.resource.data, docId);
+      allow update: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']) && isValidAdsRecord(request.resource.data, docId) && isAdsImmutableMetadataPreserved();
+      allow delete: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']);
+    }
+
+    match /adscontrol_hc_controlados/{docId} {
+      allow read: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']);
+      allow create: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']) && isValidAdsHcControlado(request.resource.data, docId);
+      allow update: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']) && isValidAdsHcControlado(request.resource.data, docId) && isAdsImmutableMetadataPreserved();
+      allow delete: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']);
+    }
+
+    match /adscontrol_hc_equipamentos/{docId} {
+      allow read: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']);
+      allow create: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']) && isValidAdsRecord(request.resource.data, docId);
+      allow update: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']) && isValidAdsRecord(request.resource.data, docId) && isAdsImmutableMetadataPreserved();
+      allow delete: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']);
+    }
+
+    match /adscontrol_hc_chamados/{docId} {
+      allow read: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']);
+      allow create: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']) && isValidAdsRecord(request.resource.data, docId);
+      allow update: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']) && isValidAdsRecord(request.resource.data, docId) && isAdsImmutableMetadataPreserved();
+      allow delete: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']);
+    }
+
+    match /adscontrol_hc_documentos/{docId} {
+      allow read: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']);
+      allow create: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']) && isValidAdsRecord(request.resource.data, docId);
+      allow update: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']) && isValidAdsRecord(request.resource.data, docId) && isAdsImmutableMetadataPreserved();
+      allow delete: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']);
+    }
+
+    match /adscontrol_hc_patrimonio_adm/{docId} {
+      allow read: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']);
+      allow create: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']) && isValidAdsRecord(request.resource.data, docId);
+      allow update: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']) && isValidAdsRecord(request.resource.data, docId) && isAdsImmutableMetadataPreserved();
+      allow delete: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']);
+    }
+
+    match /adscontrol_hc_estoque_adm/{docId} {
+      allow read: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']);
+      allow create: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']) && isValidAdsRecord(request.resource.data, docId);
+      allow update: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']) && isValidAdsRecord(request.resource.data, docId) && isAdsImmutableMetadataPreserved();
+      allow delete: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']);
+    }
+
+    match /adscontrol_hc_qualidade/{docId} {
+      allow read: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']);
+      allow create: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']) && isValidAdsRecord(request.resource.data, docId);
+      allow update: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']) && isValidAdsRecord(request.resource.data, docId) && isAdsImmutableMetadataPreserved();
+      allow delete: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']);
+    }
+
+    match /adscontrol_hc_config/{docId} {
+      allow read: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']);
+      allow create: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']) && isValidAdsRecord(request.resource.data, docId);
+      allow update: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']) && isValidAdsRecord(request.resource.data, docId) && isAdsImmutableMetadataPreserved();
+      allow delete: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']);
+    }
+
+    match /adscontrol_hc_inventario_domiciliar/{docId} {
+      allow read: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']);
+      allow create: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']) && isValidAdsRecord(request.resource.data, docId);
+      allow update: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']) && isValidAdsRecord(request.resource.data, docId) && isAdsImmutableMetadataPreserved();
+      allow delete: if hasAdsAnySetor(['homecare_adm', 'homecare_farmacia', 'homecare_gestao', 'direcao']);
+    }
+
+    // ---------------------------------------------------------------
+    // Direção Geral Collections
+    // ---------------------------------------------------------------
+
+    match /adscontrol_dir_tarefas/{docId} {
+      allow read: if hasAdsSetor('direcao');
+      allow create: if hasAdsSetor('direcao') && isValidAdsDirTarefa(request.resource.data, docId);
+      allow update: if hasAdsSetor('direcao') && isValidAdsDirTarefa(request.resource.data, docId) && isAdsImmutableMetadataPreserved();
+      allow delete: if hasAdsSetor('direcao');
+    }
+
+    match /adscontrol_dir_aprovacoes/{docId} {
+      allow read: if hasAdsSetor('direcao');
+      allow create: if hasAdsSetor('direcao') && isValidAdsDirAprovacao(request.resource.data, docId);
+      allow update: if hasAdsSetor('direcao') && isValidAdsDirAprovacao(request.resource.data, docId) && isAdsImmutableMetadataPreserved();
+      allow delete: if hasAdsSetor('direcao');
+    }
+
+    // ---------------------------------------------------------------
+    // Cursos Collections
+    // ---------------------------------------------------------------
+
+    match /adscontrol_cur_cursos/{docId} {
+      allow read: if hasAdsAnySetor(['cursos', 'direcao']);
+      allow create: if hasAdsAnySetor(['cursos', 'direcao']) && isValidAdsCurCurso(request.resource.data, docId);
+      allow update: if hasAdsAnySetor(['cursos', 'direcao']) && isValidAdsCurCurso(request.resource.data, docId) && isAdsImmutableMetadataPreserved();
+      allow delete: if hasAdsAnySetor(['cursos', 'direcao']);
+    }
+
+    match /adscontrol_cur_turmas/{docId} {
+      allow read: if hasAdsAnySetor(['cursos', 'direcao']);
+      allow create: if hasAdsAnySetor(['cursos', 'direcao']) && isValidAdsCurTurma(request.resource.data, docId);
+      allow update: if hasAdsAnySetor(['cursos', 'direcao']) && isValidAdsCurTurma(request.resource.data, docId) && isAdsImmutableMetadataPreserved();
+      allow delete: if hasAdsAnySetor(['cursos', 'direcao']);
+    }
+
+    match /adscontrol_cur_pessoas/{docId} {
+      allow read: if hasAdsAnySetor(['cursos', 'direcao']);
+      allow create: if hasAdsAnySetor(['cursos', 'direcao']) && isValidAdsCurPessoa(request.resource.data, docId);
+      allow update: if hasAdsAnySetor(['cursos', 'direcao']) && isValidAdsCurPessoa(request.resource.data, docId) && isAdsImmutableMetadataPreserved();
+      allow delete: if hasAdsAnySetor(['cursos', 'direcao']);
+    }
+
+    match /adscontrol_cur_frequencias/{docId} {
+      allow read: if hasAdsAnySetor(['cursos', 'direcao']);
+      allow create: if hasAdsAnySetor(['cursos', 'direcao']) && isValidAdsCurFrequencia(request.resource.data, docId);
+      allow update: if hasAdsAnySetor(['cursos', 'direcao']) && isValidAdsCurFrequencia(request.resource.data, docId) && isAdsImmutableMetadataPreserved();
+      allow delete: if hasAdsAnySetor(['cursos', 'direcao']);
+    }
+  }
+}

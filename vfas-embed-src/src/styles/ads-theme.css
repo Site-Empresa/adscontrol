@@ -1,0 +1,232 @@
+/* ============================================================================
+ * ADS CONTROL Executive Theme Override para VFAS Control embarcado
+ * Paleta oficial: Navy #0F2747 / #081529 + Gold #C8A96A / #D8B978 + Slate #F8FAFC
+ * ============================================================================ */
+
+:root {
+  --color-navy-deep: #081529;
+  --color-navy-inst: #0F2747;
+  --color-teal: #B8924A;
+  --color-white: #FFFFFF;
+  --color-ice: #F8FAFC;
+  --color-text-muted: #64748B;
+  --color-success: #059669;
+  --color-warning: #D97706;
+  --color-danger: #E11D48;
+
+  --color-text-primary: #0F2747;
+  --color-text-secondary: #334155;
+  --color-border: #E2E8F0;
+  --color-border-strong: #CBD5E1;
+  --color-surface-subtle: #F8FAFC;
+  --color-surface-hover: #F1F5F9;
+
+  --color-teal-soft: rgba(200, 169, 106, 0.16);
+  --color-navy-soft: rgba(15, 39, 71, 0.08);
+  --color-success-soft: rgba(5, 150, 105, 0.12);
+  --color-warning-soft: rgba(217, 119, 6, 0.14);
+  --color-danger-soft: rgba(225, 29, 72, 0.12);
+
+  --radius-xs: 6px;
+  --radius-sm: 10px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+
+  --shadow-xs: 0 1px 2px rgba(8, 21, 41, 0.04);
+  --shadow-sm: 0 1px 3px rgba(8, 21, 41, 0.06);
+  --shadow-md: 0 8px 24px rgba(8, 21, 41, 0.08);
+  --shadow-modal: 0 20px 50px rgba(8, 21, 41, 0.22);
+}
+
+body {
+  background: transparent !important;
+  color: #0F2747;
+  font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+}
+
+/* Modo integrado: oculta sidebar/topbar duplicados do VFAS */
+body.ads-embed .sidebar,
+body.ads-embed .sidebar-backdrop,
+body.ads-embed .topbar,
+body.ads-embed .mobile-bottom-nav {
+  display: none !important;
+}
+
+body.ads-embed .app-shell {
+  display: block !important;
+  min-height: 100% !important;
+  background: transparent !important;
+}
+
+body.ads-embed .main-wrapper {
+  margin-left: 0 !important;
+  padding-top: 0 !important;
+  min-height: 100vh !important;
+  background: transparent !important;
+}
+
+body.ads-embed .main-content,
+body.ads-embed .page-content {
+  padding: 2px 4px 36px !important;
+  max-width: 100% !important;
+}
+
+/* Tipografia & Cabeçalhos de página no padrão ADS CONTROL */
+.page-header h2 {
+  color: #0F2747 !important;
+  font-weight: 800 !important;
+  letter-spacing: -0.02em;
+}
+
+.page-header p {
+  color: #64748B !important;
+}
+
+/* Cards brancos limpos rounded-2xl */
+.card,
+.kpi-card,
+.stat-card {
+  background: #FFFFFF !important;
+  border: 1px solid #E2E8F0 !important;
+  border-radius: 16px !important;
+  box-shadow: 0 1px 2px rgba(8, 21, 41, 0.04) !important;
+}
+
+.card-header {
+  border-bottom: 1px solid #F1F5F9 !important;
+}
+
+.card-title {
+  color: #0F2747 !important;
+  font-weight: 700 !important;
+}
+
+/* Botões no padrão executivo ADS CONTROL (Navy + Gold) */
+.btn {
+  border-radius: 12px !important;
+  font-weight: 600 !important;
+  transition: all 150ms ease !important;
+}
+
+.btn-primary {
+  background: #0F2747 !important;
+  border-color: #0F2747 !important;
+  color: #FFFFFF !important;
+}
+
+.btn-primary:hover {
+  background: #163661 !important;
+  border-color: #163661 !important;
+}
+
+.btn-teal {
+  background: linear-gradient(135deg, #D8B978 0%, #B8924A 100%) !important;
+  border-color: #C8A96A !important;
+  color: #0A182D !important;
+  font-weight: 700 !important;
+}
+
+.btn-teal:hover {
+  filter: brightness(1.05);
+}
+
+.btn-secondary {
+  background: #FFFFFF !important;
+  border: 1px solid #E2E8F0 !important;
+  color: #0F2747 !important;
+}
+
+.btn-secondary:hover {
+  border-color: #C8A96A !important;
+  background: #F8FAFC !important;
+}
+
+/* Inputs e Selects */
+.input,
+.select,
+textarea.input {
+  border-radius: 12px !important;
+  border-color: #E2E8F0 !important;
+  background: #FFFFFF !important;
+  color: #0F2747 !important;
+}
+
+.input:focus,
+.select:focus,
+textarea.input:focus {
+  border-color: #C8A96A !important;
+  box-shadow: 0 0 0 3px rgba(200, 169, 106, 0.18) !important;
+}
+
+/* Tabelas */
+.data-table thead th {
+  background: #F8FAFC !important;
+  color: #64748B !important;
+  font-size: 10.5px !important;
+  font-weight: 700 !important;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  border-bottom: 1px solid #E2E8F0 !important;
+}
+
+.data-table tbody tr:hover {
+  background: rgba(248, 250, 252, 0.85) !important;
+}
+
+/* Badges */
+.badge {
+  border-radius: 9999px !important;
+  font-weight: 700 !important;
+}
+
+.badge-teal {
+  background: rgba(200, 169, 106, 0.18) !important;
+  color: #7A5E24 !important;
+}
+
+.badge-navy {
+  background: rgba(15, 39, 71, 0.10) !important;
+  color: #0F2747 !important;
+}
+
+/* Modais */
+.modal-backdrop {
+  background: rgba(8, 21, 41, 0.55) !important;
+  backdrop-filter: blur(3px) !important;
+}
+
+.modal-dialog {
+  border-radius: 18px !important;
+  border: 1px solid #E2E8F0 !important;
+}
+
+.modal-header {
+  background: #0F2747 !important;
+  color: #FFFFFF !important;
+  border-radius: 17px 17px 0 0 !important;
+}
+
+.modal-header .modal-title {
+  color: #FFFFFF !important;
+}
+
+.modal-header .modal-close {
+  color: rgba(255, 255, 255, 0.8) !important;
+}
+
+/* Boot screen clean */
+.boot-screen {
+  min-height: 60vh !important;
+  background: transparent !important;
+}
+
+.boot-card {
+  background: #FFFFFF !important;
+  border: 1px solid #E2E8F0 !important;
+  border-radius: 18px !important;
+  box-shadow: 0 8px 24px rgba(8, 21, 41, 0.08) !important;
+}
+
+.boot-title {
+  color: #0F2747 !important;
+}

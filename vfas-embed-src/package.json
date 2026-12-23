@@ -1,0 +1,26 @@
+{
+  "name": "vfas-control",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "VFAS - Sistema Integrado de Gestão de Estoque Hospitalar em Tempo Real (Firebase)",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "provision": "node scripts/provision-firebase.mjs"
+  },
+  "dependencies": {
+    "chart.js": "^4.4.8",
+    "firebase": "^11.4.0",
+    "jspdf": "^2.5.2",
+    "jspdf-autotable": "^3.8.4",
+    "lucide": "^0.475.0",
+    "xlsx": "^0.18.5"
+  },
+  "devDependencies": {
+    "vite": "^6.2.0",
+    "vitest": "^3.0.7"
+  }
+}

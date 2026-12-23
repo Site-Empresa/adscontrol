@@ -1,0 +1,14 @@
+{
+  "projects": {
+    "default": "sige-hospitalar-vfas"
+  },
+  "targets": {
+    "sige-hospitalar-vfas": {
+      "hosting": {
+        "adscontrol": [
+          "adscontrol"
+        ]
+      }
+    }
+  }
+}
