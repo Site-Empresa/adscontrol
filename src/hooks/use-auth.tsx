@@ -1,16 +1,24 @@
-import type { User } from "@supabase/supabase-js";
 import { canAccessModule, canWriteModule, hasOperationalRole, type ModuleKey } from "@/lib/rbac";
+
+type LocalAuthUser = {
+  id: string;
+  email?: string;
+  app_metadata: Record<string, unknown>;
+  user_metadata: Record<string, unknown>;
+  aud: string;
+  created_at: string;
+};
 
 export const MOCK_USER_ID = "00000000-0000-4000-8000-000000000001";
 
-const MOCK_USER = {
+const MOCK_USER: LocalAuthUser = {
   id: MOCK_USER_ID,
   email: "financeiro@adscontrol.local",
   app_metadata: { provider: "local" },
   user_metadata: { full_name: "Administrador Financeiro" },
   aud: "authenticated",
   created_at: "2026-01-01T00:00:00.000Z",
-} as unknown as User;
+};
 
 const MOCK_ROLES = ["admin", "gestor"];
 

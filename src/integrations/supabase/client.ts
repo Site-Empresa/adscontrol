@@ -1,4 +1,3 @@
-import type { SupabaseClient } from "@supabase/supabase-js";
 import type { Database } from "./types";
 import {
   collection,
@@ -764,4 +763,66 @@ const firestoreAdapter = {
   },
 };
 
-export const supabase = firestoreAdapter as unknown as SupabaseClient<Database>;
+type DbErrorObj = { message: string; code?: string };
+type DbResultList<Row> =
+  | { data: Row[]; error: null; count?: number | null }
+  | { data: null; error: DbErrorObj; count?: number | null };
+type DbResultSingle<Row> =
+  | { data: Row; error: null }
+  | { data: null; error: DbErrorObj };
+type DbTables = Database["public"]["Tables"];
+type DbViews = Database["public"]["Views"];
+type DbFunctions = Database["public"]["Functions"];
+type RowOf<T extends keyof DbTables | keyof DbViews> = T extends keyof DbTables
+  ? DbTables[T]["Row"]
+  : T extends keyof DbViews
+    ? DbViews[T]["Row"]
+    : Record<string, unknown>;
+
+interface LocalQueryBuilder<Row> extends PromiseLike<DbResultList<Row>> {
+  select(columns?: string, opts?: { count?: string; head?: boolean }): LocalQueryBuilder<Row>;
+  insert(values: unknown, opts?: unknown): LocalQueryBuilder<Row>;
+  update(values: unknown, opts?: unknown): LocalQueryBuilder<Row>;
+  upsert(values: unknown, opts?: unknown): LocalQueryBuilder<Row>;
+  delete(opts?: unknown): LocalQueryBuilder<Row>;
+  eq(col: string, val: unknown): LocalQueryBuilder<Row>;
+  neq(col: string, val: unknown): LocalQueryBuilder<Row>;
+  gt(col: string, val: unknown): LocalQueryBuilder<Row>;
+  gte(col: string, val: unknown): LocalQueryBuilder<Row>;
+  lt(col: string, val: unknown): LocalQueryBuilder<Row>;
+  lte(col: string, val: unknown): LocalQueryBuilder<Row>;
+  in(col: string, vals: readonly unknown[]): LocalQueryBuilder<Row>;
+  is(col: string, val: unknown): LocalQueryBuilder<Row>;
+  not(col: string, op: string, val: unknown): LocalQueryBuilder<Row>;
+  ilike(col: string, pattern: string): LocalQueryBuilder<Row>;
+  like(col: string, pattern: string): LocalQueryBuilder<Row>;
+  or(filters: string): LocalQueryBuilder<Row>;
+  order(col: string, opts?: { ascending?: boolean; nullsFirst?: boolean }): LocalQueryBuilder<Row>;
+  limit(n: number): LocalQueryBuilder<Row>;
+  range(from: number, to: number): LocalQueryBuilder<Row>;
+  single(): Promise<DbResultSingle<Row>>;
+  maybeSingle(): Promise<{ data: Row | null; error: DbErrorObj | null }>;
+}
+
+interface LocalStorageBucket {
+  upload(path: string, file: Blob | File, opts?: Record<string, unknown>): Promise<DbResultSingle<{ path: string }>>;
+  remove(paths: string[]): Promise<{ data: unknown; error: DbErrorObj | null }>;
+  createSignedUrl(path: string, expiresIn?: number): Promise<DbResultSingle<{ signedUrl: string }>>;
+  getPublicUrl(path: string): { data: { publicUrl: string } };
+}
+
+interface LocalDbClient {
+  from<T extends keyof DbTables | keyof DbViews>(table: T): LocalQueryBuilder<RowOf<T>>;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  from(table: string): LocalQueryBuilder<any>;
+  rpc<F extends keyof DbFunctions>(
+    fn: F,
+    args?: Record<string, unknown>,
+  ): Promise<DbResultSingle<DbFunctions[F]["Returns"]>>;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  rpc(fn: string, args?: Record<string, unknown>): Promise<{ data: any; error: DbErrorObj | null }>;
+  storage: { from(bucket: string): LocalStorageBucket };
+  auth: typeof firestoreAdapter.auth;
+}
+
+export const supabase = firestoreAdapter as unknown as LocalDbClient;
