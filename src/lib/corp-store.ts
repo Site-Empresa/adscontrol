@@ -165,7 +165,7 @@ export type CurPessoa = {
   anexo_pagamento_url?: string;
   anexo_pagamento_nome?: string;
   anexo_pagamento_path?: string;
-  forma_pagamento?: "boleto_mensal" | "pix" | "cartao_credito" | "avista_5" | "boleto_pix" | "";
+  forma_pagamento?: "boleto_mensal" | "cartao_mensal" | "pix" | "cartao_credito" | "avista_5" | "boleto_pix" | "";
   valor_total_curso?: number;
   qtd_parcelas?: number;
   parcelas?: CurParcela[];

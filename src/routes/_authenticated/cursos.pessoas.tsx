@@ -895,10 +895,12 @@ function CursosPessoasPage() {
                 </section>
               )}
 
-              {/* 4. Pagamento (Boleto = parcelas + dia venc. | PIX/Cartão/À vista = só 1 caixa de comprovante) */}
+              {/* 4. Pagamento (Mensalidade PIX/Boleto ou Cartão Mensal = parcelas + dia venc. | Pagamento único = só 1 caixa de comprovante) */}
               {f.papel === "aluno" && (() => {
-                const isBoleto =
-                  f.forma_pagamento === "boleto_mensal" || f.forma_pagamento === "boleto_pix";
+                const isMensalidade =
+                  f.forma_pagamento === "boleto_mensal" ||
+                  f.forma_pagamento === "boleto_pix" ||
+                  f.forma_pagamento === "cartao_mensal";
                 return (
                   <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-4">
                     <h3 className="text-[11px] font-bold uppercase tracking-wider text-[#0F2747]">
@@ -910,18 +912,22 @@ function CursosPessoasPage() {
                           value={f.forma_pagamento || "boleto_mensal"}
                           onChange={(e) => {
                             const forma = e.target.value as CurPessoa["forma_pagamento"];
-                            const virouBoleto = forma === "boleto_mensal" || forma === "boleto_pix";
+                            const virouMensal =
+                              forma === "boleto_mensal" ||
+                              forma === "boleto_pix" ||
+                              forma === "cartao_mensal";
                             setF((s) => ({
                               ...s,
                               forma_pagamento: forma,
-                              dia_vencimento: virouBoleto ? s.dia_vencimento || "10" : "",
-                              situacao_pagamento: virouBoleto ? s.situacao_pagamento || "pendente" : "quitado",
+                              dia_vencimento: virouMensal ? s.dia_vencimento || "10" : "",
+                              situacao_pagamento: virouMensal ? s.situacao_pagamento || "pendente" : "quitado",
                             }));
                           }}
                         >
                           <option value="boleto_mensal">Mensalidade (PIX / Boleto)</option>
+                          <option value="cartao_mensal">Mensalidade (Cartão de Crédito)</option>
+                          <option value="cartao_credito">Cartão de Crédito (Valor Total)</option>
                           <option value="pix">PIX (À vista)</option>
-                          <option value="cartao_credito">Cartão de Crédito</option>
                           <option value="avista_5">À vista com 5% de desconto</option>
                         </Select>
                       </Field>
@@ -935,7 +941,7 @@ function CursosPessoasPage() {
                           }
                         />
                       </Field>
-                      {isBoleto && (
+                      {isMensalidade && (
                         <>
                           <Field label="Dia de Vencimento da Mensalidade">
                             <Select
@@ -986,10 +992,10 @@ function CursosPessoasPage() {
                       </Field>
                     </div>
 
-                    {isBoleto ? (
+                    {isMensalidade ? (
                       <>
                         <p className="rounded-xl border border-blue-100 bg-blue-50/70 px-3 py-2 text-[11px] font-medium text-blue-800">
-                          Alunos em <strong>Mensalidade (PIX / Boleto)</strong> aparecem automaticamente na aba{" "}
+                          Alunos em <strong>Mensalidade (PIX / Boleto ou Cartão de Crédito)</strong> aparecem automaticamente na aba{" "}
                           <strong>Controle de Pagamentos</strong> para acompanhamento e baixa de cada parcela.
                         </p>
                         {/* Tabela de Parcelas (somente Boleto) */}

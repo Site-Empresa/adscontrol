@@ -36,8 +36,9 @@ export const Route = createFileRoute("/_authenticated/cursos/pagamentos")({
 const FORMA_LABEL: Record<string, string> = {
   boleto_mensal: "Mensalidade (PIX / Boleto)",
   boleto_pix: "Mensalidade (PIX / Boleto)",
+  cartao_mensal: "Mensalidade (Cartão de Crédito)",
   pix: "PIX (À vista)",
-  cartao_credito: "Cartão de Crédito",
+  cartao_credito: "Cartão de Crédito (Valor Total)",
   avista_5: "À vista (5% desc.)",
 };
 
@@ -50,7 +51,11 @@ const BADGE_CURSO: Record<TipoCursoAnrc, string> = {
 type TipoMensagemCobranca = "amanha" | "hoje" | "atrasado";
 
 function isAlunoMensalidade(a: CurPessoa): boolean {
-  return a.forma_pagamento === "boleto_mensal" || a.forma_pagamento === "boleto_pix";
+  return (
+    a.forma_pagamento === "boleto_mensal" ||
+    a.forma_pagamento === "boleto_pix" ||
+    a.forma_pagamento === "cartao_mensal"
+  );
 }
 
 function calcularResumoAluno(a: CurPessoa) {

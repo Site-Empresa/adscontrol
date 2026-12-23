@@ -502,11 +502,15 @@ export async function gerarPdfFichaAlunoAnrc(aluno: CurPessoa) {
   doc.text("FORMA DE PAGAMENTO", w / 2, 36.5, { align: "center" });
 
   const fpAv = aluno.forma_pagamento === "avista_5" || aluno.forma_pagamento === "pix" ? "X" : " ";
-  const fpCc = aluno.forma_pagamento === "cartao_credito" ? "X" : " ";
+  const fpCc =
+    aluno.forma_pagamento === "cartao_credito" || aluno.forma_pagamento === "cartao_mensal"
+      ? "X"
+      : " ";
   const fpBp =
     aluno.forma_pagamento === "boleto_mensal" || aluno.forma_pagamento === "boleto_pix"
       ? "X"
       : " ";
+  const isCartaoMensal = aluno.forma_pagamento === "cartao_mensal";
   const valStr = fmtMoeda(aluno.valor_total_curso) || "___________";
   const qtdP =
     aluno.qtd_parcelas || (tipo === "bombeiro_civil" ? 10 : tipo === "reciclagem_aph" ? 1 : 5);
@@ -522,7 +526,9 @@ export async function gerarPdfFichaAlunoAnrc(aluno: CurPessoa) {
     47,
   );
   doc.text(
-    `( ${fpCc} ) Cartão de crédito: ${fpCc === "X" ? valStr : "R$ __________"}  dividido em até ${fpCc === "X" ? qtdP : "___"}x com acréscimo`,
+    isCartaoMensal
+      ? `( X ) Cartão de crédito (Mensalidade): ${qtdP}x  ${valParc}`
+      : `( ${fpCc} ) Cartão de crédito: ${fpCc === "X" ? valStr : "R$ __________"}  dividido em até ${fpCc === "X" ? qtdP : "___"}x com acréscimo`,
     28,
     57,
   );
